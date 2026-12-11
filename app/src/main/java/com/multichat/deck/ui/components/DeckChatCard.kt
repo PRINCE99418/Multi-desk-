@@ -62,6 +62,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -90,6 +91,7 @@ import com.multichat.deck.ui.theme.CardLabelColors
 import com.multichat.deck.ui.theme.CyanBusiness
 import com.multichat.deck.ui.theme.EmeraldPrimary
 import com.multichat.deck.ui.theme.senderColorFor
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 
@@ -117,13 +119,13 @@ fun DeckChatCard(
     onManageQuickReplies: () -> Unit,
     onRequestRemove: () -> Unit,
     onMainDraftChange: (String) -> Unit,
-    onSendMainReply: () -> Unit,
+    onSendMainReply: (String) -> Unit,
     onInputFocusChanged: (Boolean) -> Unit,
     onTagMessage: (ChatMessageEntity) -> Unit,
     onUpdateTagDraft: (String, String) -> Unit,
     onRemoveTag: (String) -> Unit,
-    onSendSingleTag: (TaggedReplyEntity) -> Unit,
-    onSendAllTags: () -> Unit,
+    onSendSingleTag: (TaggedReplyEntity, String) -> Unit,
+    onSendAllTags: (List<TaggedReplyEntity>) -> Unit,
     onRetryFailedMessage: (ChatMessageEntity) -> Unit,
     onInsertQuickReply: (String) -> Unit
 ) {
@@ -132,12 +134,40 @@ fun DeckChatCard(
     var showColorMenu by remember { mutableStateOf(false) }
     var loadedMessageCount by remember(chat.chatKey) { mutableIntStateOf(20) }
 
+    var localMainDraft by remember(chat.chatKey) { mutableStateOf(chat.mainDraft) }
+    var mainFocused by remember(chat.chatKey) { mutableStateOf(false) }
+    val tagDrafts = remember(chat.chatKey) { mutableStateMapOf<String, String>() }
+
+    LaunchedEffect(chat.mainDraft, mainFocused) {
+        if (!mainFocused && chat.mainDraft != localMainDraft) {
+            localMainDraft = chat.mainDraft
+        }
+    }
+
+    LaunchedEffect(localMainDraft) {
+        if (localMainDraft != chat.mainDraft) {
+            delay(350L)
+            if (localMainDraft != chat.mainDraft) {
+                onMainDraftChange(localMainDraft)
+            }
+        }
+    }
+
+    LaunchedEffect(tags) {
+        val activeKeys = tags.mapTo(HashSet()) { it.tagKey }
+        tagDrafts.keys.retainAll(activeKeys)
+        tags.forEach { t ->
+            if (!tagDrafts.containsKey(t.tagKey)) {
+                tagDrafts[t.tagKey] = t.draftText
+            }
+        }
+    }
+
     val chevronRotation by animateFloatAsState(
         targetValue = if (chat.isExpanded) 180f else 0f,
         label = "chevron_rotation"
     )
-    val now = System.currentTimeMillis()
-    val isSnoozed = chat.snoozedUntilMs > now
+    val isSnoozed = chat.snoozedUntilMs > 0L && chat.snoozedUntilMs > System.currentTimeMillis()
     val isNeedsReply = chat.needsReply && !isSnoozed
     val borderColor = when {
         isNeedsReply -> AmberNeedsReply.copy(alpha = 0.85f)
@@ -358,12 +388,14 @@ fun DeckChatCard(
                 enter = expandVertically(),
                 exit = shrinkVertically()
             ) {
-                val recentMessagesDesc by messagesFlowProvider(chat.chatKey, loadedMessageCount)
-                    .collectAsStateWithLifecycle(initialValue = emptyList())
+                val messagesFlow = remember(chat.chatKey, loadedMessageCount) {
+                    messagesFlowProvider(chat.chatKey, loadedMessageCount)
+                }
+                val recentMessagesDesc by messagesFlow.collectAsStateWithLifecycle(initialValue = emptyList())
                 val chronological = remember(recentMessagesDesc) { recentMessagesDesc.asReversed() }
                 val listState = rememberLazyListState()
 
-                LaunchedEffect(chronological.size) {
+                LaunchedEffect(chronological.lastOrNull()?.messageKey) {
                     if (chronological.isNotEmpty()) {
                         listState.scrollToItem(chronological.lastIndex)
                     }
@@ -399,7 +431,8 @@ fun DeckChatCard(
                         ) {
                             items(
                                 items = chronological,
-                                key = { it.messageKey }
+                                key = { it.messageKey },
+                                contentType = { "message_bubble" }
                             ) { msg ->
                                 MessageBubble(
                                     message = msg,
@@ -422,9 +455,19 @@ fun DeckChatCard(
                     tags.forEach { tag ->
                         TaggedReplyRow(
                             tag = tag,
-                            onDraftChange = { onUpdateTagDraft(tag.tagKey, it) },
-                            onSend = { onSendSingleTag(tag) },
-                            onRemove = { onRemoveTag(tag.tagKey) },
+                            initialDraft = tagDrafts[tag.tagKey] ?: tag.draftText,
+                            onLocalDraftChanged = { draftText -> tagDrafts[tag.tagKey] = draftText },
+                            onPersistDraft = { draftText -> onUpdateTagDraft(tag.tagKey, draftText) },
+                            onSend = { draftText ->
+                                if (draftText.isNotBlank()) {
+                                    tagDrafts.remove(tag.tagKey)
+                                }
+                                onSendSingleTag(tag, draftText)
+                            },
+                            onRemove = {
+                                tagDrafts.remove(tag.tagKey)
+                                onRemoveTag(tag.tagKey)
+                            },
                             onFocusChanged = { focused ->
                                 onInputFocusChanged(focused)
                                 if (focused) {
@@ -435,7 +478,13 @@ fun DeckChatCard(
                     }
                     if (tags.size >= 2) {
                         Button(
-                            onClick = onSendAllTags,
+                            onClick = {
+                                val mergedTags = tags.map { t ->
+                                    val live = tagDrafts[t.tagKey] ?: t.draftText
+                                    if (live != t.draftText) t.copy(draftText = live) else t
+                                }
+                                onSendAllTags(mergedTags)
+                            },
                             colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -462,7 +511,11 @@ fun DeckChatCard(
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = MaterialTheme.colorScheme.surfaceVariant,
-                            modifier = Modifier.clickable { onInsertQuickReply(qr.body) }
+                            modifier = Modifier.clickable {
+                                val updated = if (localMainDraft.isBlank()) qr.body else "$localMainDraft ${qr.body}"
+                                localMainDraft = updated
+                                onInsertQuickReply(updated)
+                            }
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -483,6 +536,13 @@ fun DeckChatCard(
             }
 
             // Always-visible 1-line Reply Box
+            val submitMainReply = {
+                val txt = localMainDraft.trim()
+                if (txt.isNotEmpty()) {
+                    localMainDraft = ""
+                    onSendMainReply(txt)
+                }
+            }
             Spacer(Modifier.height(if (compactDensity) 4.dp else 6.dp))
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -493,8 +553,8 @@ fun DeckChatCard(
                     .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp)
             ) {
                 BasicTextField(
-                    value = chat.mainDraft,
-                    onValueChange = onMainDraftChange,
+                    value = localMainDraft,
+                    onValueChange = { localMainDraft = it },
                     singleLine = true,
                     textStyle = MaterialTheme.typography.bodyMedium.copy(
                         color = MaterialTheme.colorScheme.onSurface,
@@ -502,10 +562,14 @@ fun DeckChatCard(
                     ),
                     cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                    keyboardActions = KeyboardActions(onSend = { onSendMainReply() }),
+                    keyboardActions = KeyboardActions(onSend = { submitMainReply() }),
                     modifier = Modifier
                         .weight(1f)
                         .onFocusChanged { state ->
+                            mainFocused = state.isFocused
+                            if (!state.isFocused && localMainDraft != chat.mainDraft) {
+                                onMainDraftChange(localMainDraft)
+                            }
                             onInputFocusChanged(state.isFocused)
                             if (state.isFocused) {
                                 coroutineScope.launch { bringIntoViewRequester.bringIntoView() }
@@ -513,7 +577,7 @@ fun DeckChatCard(
                         }
                         .testTag("reply_input_${chat.chatJid}"),
                     decorationBox = { innerTextField ->
-                        if (chat.mainDraft.isEmpty()) {
+                        if (localMainDraft.isEmpty()) {
                             Text(
                                 text = "Reply to ${chat.displayName}...",
                                 style = MaterialTheme.typography.bodyMedium,
@@ -526,8 +590,8 @@ fun DeckChatCard(
                     }
                 )
                 IconButton(
-                    onClick = onSendMainReply,
-                    enabled = chat.mainDraft.isNotBlank(),
+                    onClick = submitMainReply,
+                    enabled = localMainDraft.isNotBlank(),
                     modifier = Modifier
                         .size(36.dp)
                         .testTag("send_reply_${chat.chatJid}")
@@ -535,7 +599,7 @@ fun DeckChatCard(
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.Send,
                         contentDescription = "Send reply",
-                        tint = if (chat.mainDraft.isNotBlank()) {
+                        tint = if (localMainDraft.isNotBlank()) {
                             MaterialTheme.colorScheme.primary
                         } else {
                             MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
@@ -551,12 +615,34 @@ fun DeckChatCard(
 @Composable
 private fun TaggedReplyRow(
     tag: TaggedReplyEntity,
-    onDraftChange: (String) -> Unit,
-    onSend: () -> Unit,
+    initialDraft: String,
+    onLocalDraftChanged: (String) -> Unit,
+    onPersistDraft: (String) -> Unit,
+    onSend: (String) -> Unit,
     onRemove: () -> Unit,
     onFocusChanged: (Boolean) -> Unit
 ) {
     val status = TagSendStatus.fromString(tag.sendStatus)
+    var localDraft by remember(tag.tagKey) { mutableStateOf(initialDraft) }
+    var isFocused by remember(tag.tagKey) { mutableStateOf(false) }
+
+    LaunchedEffect(tag.draftText, isFocused) {
+        if (!isFocused && tag.draftText != localDraft) {
+            localDraft = tag.draftText
+            onLocalDraftChanged(tag.draftText)
+        }
+    }
+
+    LaunchedEffect(localDraft) {
+        onLocalDraftChanged(localDraft)
+        if (localDraft != tag.draftText) {
+            delay(250L)
+            if (localDraft != tag.draftText) {
+                onPersistDraft(localDraft)
+            }
+        }
+    }
+
     Surface(
         shape = RoundedCornerShape(10.dp),
         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
@@ -604,8 +690,8 @@ private fun TaggedReplyRow(
 
             Row(verticalAlignment = Alignment.CenterVertically) {
                 BasicTextField(
-                    value = tag.draftText,
-                    onValueChange = onDraftChange,
+                    value = localDraft,
+                    onValueChange = { localDraft = it },
                     singleLine = true,
                     textStyle = MaterialTheme.typography.bodySmall.copy(
                         color = MaterialTheme.colorScheme.onSurface,
@@ -613,16 +699,22 @@ private fun TaggedReplyRow(
                     ),
                     cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                    keyboardActions = KeyboardActions(onSend = { onSend() }),
+                    keyboardActions = KeyboardActions(onSend = { onSend(localDraft) }),
                     modifier = Modifier
                         .weight(1f)
                         .clip(RoundedCornerShape(8.dp))
                         .background(MaterialTheme.colorScheme.surface)
                         .padding(horizontal = 10.dp, vertical = 8.dp)
-                        .onFocusChanged { onFocusChanged(it.isFocused) }
+                        .onFocusChanged {
+                            isFocused = it.isFocused
+                            if (!it.isFocused && localDraft != tag.draftText) {
+                                onPersistDraft(localDraft)
+                            }
+                            onFocusChanged(it.isFocused)
+                        }
                         .testTag("tag_input_${tag.quotedMessageId}"),
                     decorationBox = { inner ->
-                        if (tag.draftText.isEmpty()) {
+                        if (localDraft.isEmpty()) {
                             Text(
                                 text = "Reply to this quoted message...",
                                 style = MaterialTheme.typography.bodySmall,
@@ -634,7 +726,7 @@ private fun TaggedReplyRow(
                 )
                 Spacer(Modifier.width(4.dp))
                 IconButton(
-                    onClick = onSend,
+                    onClick = { onSend(localDraft) },
                     modifier = Modifier
                         .size(34.dp)
                         .testTag("send_tag_${tag.quotedMessageId}")

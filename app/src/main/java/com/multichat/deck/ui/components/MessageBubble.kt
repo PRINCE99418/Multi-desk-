@@ -1,6 +1,6 @@
 package com.multichat.deck.ui.components
 
-import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -43,9 +43,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -66,10 +66,9 @@ import androidx.compose.ui.unit.dp
 import com.multichat.deck.data.db.ChatMessageEntity
 import com.multichat.deck.data.model.DeliveryStatus
 import com.multichat.deck.data.model.MessageType
-import com.multichat.deck.ui.theme.CyanBusiness
 import com.multichat.deck.ui.theme.EmeraldPrimary
+import com.multichat.deck.ui.theme.WhatsAppBlueTick
 import com.multichat.deck.ui.theme.senderColorFor
-import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -87,8 +86,14 @@ fun MessageBubble(
 ) {
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
-    val scope = rememberCoroutineScope()
-    val offsetX = remember { Animatable(0f) }
+    var rawDragPx by remember(message.messageKey) { mutableFloatStateOf(0f) }
+    var isDragging by remember(message.messageKey) { mutableStateOf(false) }
+    val animatedOffsetPx by animateFloatAsState(
+        targetValue = rawDragPx,
+        animationSpec = spring(dampingRatio = 0.65f, stiffness = 450f),
+        label = "bubble_swipe_offset"
+    )
+    val currentOffsetPx = if (isDragging) rawDragPx else animatedOffsetPx
 
     val maxDragPx = with(density) { 64.dp.toPx() }
     val triggerPx = with(density) { 48.dp.toPx() }
@@ -101,8 +106,8 @@ fun MessageBubble(
     var expandedLongText by remember(message.messageKey) { mutableStateOf(false) }
     val isLongText = message.text.length > 260
 
-    val dragFraction = (abs(offsetX.value) / triggerPx).coerceIn(0f, 1f)
-    val swipeDirection = if (offsetX.value >= 0f) 1 else -1
+    val dragFraction = (abs(currentOffsetPx) / triggerPx).coerceIn(0f, 1f)
+    val swipeDirection = if (currentOffsetPx >= 0f) 1 else -1
 
     Box(
         modifier = Modifier
@@ -110,39 +115,38 @@ fun MessageBubble(
             .padding(vertical = 3.dp)
             .pointerInput(message.messageKey) {
                 detectHorizontalDragGestures(
-                    onDragStart = { triggeredDuringGesture = false },
+                    onDragStart = {
+                        isDragging = true
+                        triggeredDuringGesture = false
+                    },
                     onHorizontalDrag = { _, dragAmount ->
-                        scope.launch {
-                            val next = (offsetX.value + dragAmount).coerceIn(-maxDragPx, maxDragPx)
-                            offsetX.snapTo(next)
-                            if (!triggeredDuringGesture && abs(next) >= triggerPx) {
-                                triggeredDuringGesture = true
-                                if (hapticsEnabled) {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                }
+                        val next = (rawDragPx + dragAmount).coerceIn(-maxDragPx, maxDragPx)
+                        rawDragPx = next
+                        if (!triggeredDuringGesture && abs(next) >= triggerPx) {
+                            triggeredDuringGesture = true
+                            if (hapticsEnabled) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             }
                         }
                     },
                     onDragEnd = {
-                        val reached = abs(offsetX.value) >= triggerPx
-                        scope.launch {
-                            if (reached) {
-                                onSwipeTag(message)
-                            }
-                            offsetX.animateTo(0f, animationSpec = spring(dampingRatio = 0.65f, stiffness = 450f))
+                        val reached = abs(rawDragPx) >= triggerPx
+                        isDragging = false
+                        rawDragPx = 0f
+                        if (reached) {
+                            onSwipeTag(message)
                         }
                     },
                     onDragCancel = {
-                        scope.launch {
-                            offsetX.animateTo(0f, animationSpec = spring(dampingRatio = 0.65f, stiffness = 450f))
-                        }
+                        isDragging = false
+                        rawDragPx = 0f
                     }
                 )
             }
             .testTag("message_bubble_${message.messageId}")
     ) {
         // Opposite-side reply arrow indicator fading in on drag
-        if (abs(offsetX.value) > 4f) {
+        if (abs(currentOffsetPx) > 4f) {
             val iconAlign = if (swipeDirection > 0) Alignment.CenterStart else Alignment.CenterEnd
             Box(
                 modifier = Modifier
@@ -179,7 +183,7 @@ fun MessageBubble(
         Column(
             modifier = Modifier
                 .align(bubbleAlign)
-                .offset { IntOffset(offsetX.value.roundToInt(), 0) }
+                .offset { IntOffset(currentOffsetPx.roundToInt(), 0) }
                 .widthIn(max = 290.dp)
                 .clip(bubbleShape)
                 .background(bubbleBg)
@@ -446,7 +450,7 @@ private fun DeliveryStatusIcon(status: DeliveryStatus) {
         DeliveryStatus.SENDING -> Icons.Default.Schedule to MaterialTheme.colorScheme.onSurfaceVariant
         DeliveryStatus.SENT, DeliveryStatus.SENT_WITHOUT_QUOTE -> Icons.Default.Check to MaterialTheme.colorScheme.onSurfaceVariant
         DeliveryStatus.DELIVERED -> Icons.Default.DoneAll to MaterialTheme.colorScheme.onSurfaceVariant
-        DeliveryStatus.READ -> Icons.Default.DoneAll to CyanBusiness
+        DeliveryStatus.READ -> Icons.Default.DoneAll to WhatsAppBlueTick
         DeliveryStatus.FAILED -> Icons.Default.ErrorOutline to MaterialTheme.colorScheme.error
         DeliveryStatus.NONE -> return
     }
@@ -454,13 +458,17 @@ private fun DeliveryStatusIcon(status: DeliveryStatus) {
         imageVector = icon,
         contentDescription = status.name,
         tint = tint,
-        modifier = Modifier.size(14.dp)
+        modifier = Modifier.size(15.dp)
     )
+}
+
+private val TIME_FORMATTER: ThreadLocal<SimpleDateFormat> = object : ThreadLocal<SimpleDateFormat>() {
+    override fun initialValue(): SimpleDateFormat = SimpleDateFormat("HH:mm", Locale.getDefault())
 }
 
 private fun formatTime(ts: Long): String {
     if (ts <= 0L) return ""
-    return SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(ts))
+    return TIME_FORMATTER.get()?.format(Date(ts)) ?: ""
 }
 
 private fun formatFileSize(bytes: Long): String {

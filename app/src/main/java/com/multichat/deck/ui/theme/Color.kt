@@ -8,6 +8,7 @@ val EmeraldContainerDark = Color(0xFF064E3B)
 val EmeraldContainerLight = Color(0xFFD1FAE5)
 
 val CyanBusiness = Color(0xFF0EA5E9)
+val WhatsAppBlueTick = Color(0xFF34B7F1)
 val CyanContainerDark = Color(0xFF0C4A6E)
 val CyanContainerLight = Color(0xFFE0F2FE)
 

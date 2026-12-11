@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.multichat.deck.data.model.SortMode
 import com.multichat.deck.data.model.ThemeMode
@@ -33,7 +34,8 @@ data class DeckSettings(
     val hideNotificationPreview: Boolean = false,
     val jumpToNextNeedsReply: Boolean = false,
     val floatingBubbleEnabled: Boolean = false,
-    val whatsappContextMenuHookEnabled: Boolean = false
+    val whatsappContextMenuHookEnabled: Boolean = false,
+    val hiddenPickerKeys: Set<String> = emptySet()
 )
 
 class SettingsRepository(private val context: Context) {
@@ -54,6 +56,7 @@ class SettingsRepository(private val context: Context) {
         val FLOATING_BUBBLE = booleanPreferencesKey("floating_bubble")
         val WA_MENU_HOOK = booleanPreferencesKey("wa_menu_hook")
         val BRIDGE_AUTH_TOKEN = stringPreferencesKey("bridge_auth_token")
+        val HIDDEN_PICKER_KEYS = stringSetPreferencesKey("hidden_picker_keys")
     }
 
     val settingsFlow: Flow<DeckSettings> = context.deckSettingsStore.data.map { prefs ->
@@ -75,7 +78,8 @@ class SettingsRepository(private val context: Context) {
             hideNotificationPreview = prefs[Keys.HIDE_NOTIF_PREVIEW] ?: false,
             jumpToNextNeedsReply = prefs[Keys.JUMP_NEXT_NEEDS_REPLY] ?: false,
             floatingBubbleEnabled = prefs[Keys.FLOATING_BUBBLE] ?: false,
-            whatsappContextMenuHookEnabled = prefs[Keys.WA_MENU_HOOK] ?: false
+            whatsappContextMenuHookEnabled = prefs[Keys.WA_MENU_HOOK] ?: false,
+            hiddenPickerKeys = prefs[Keys.HIDDEN_PICKER_KEYS] ?: emptySet()
         )
     }
 
@@ -143,5 +147,21 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setWhatsappContextMenuHookEnabled(enabled: Boolean) {
         context.deckSettingsStore.edit { it[Keys.WA_MENU_HOOK] = enabled }
+    }
+
+    suspend fun hidePickerChatKey(chatKey: String) {
+        context.deckSettingsStore.edit { prefs ->
+            val current = prefs[Keys.HIDDEN_PICKER_KEYS] ?: emptySet()
+            prefs[Keys.HIDDEN_PICKER_KEYS] = current + chatKey
+        }
+    }
+
+    suspend fun unhidePickerChatKey(chatKey: String) {
+        context.deckSettingsStore.edit { prefs ->
+            val current = prefs[Keys.HIDDEN_PICKER_KEYS]
+            if (current != null && chatKey in current) {
+                prefs[Keys.HIDDEN_PICKER_KEYS] = current - chatKey
+            }
+        }
     }
 }

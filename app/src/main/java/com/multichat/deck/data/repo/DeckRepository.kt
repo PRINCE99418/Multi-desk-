@@ -11,6 +11,8 @@ import com.multichat.deck.data.db.SeenChatEntity
 import com.multichat.deck.data.db.TaggedReplyEntity
 import com.multichat.deck.data.model.TagSendStatus
 import com.multichat.deck.data.model.buildChatKey
+import com.multichat.deck.data.model.isUselessPickerEntry
+import com.multichat.deck.data.model.sanitizePickerPreview
 import com.multichat.deck.data.prefs.SettingsRepository
 import com.multichat.deck.domain.BatchValidationResult
 import com.multichat.deck.domain.DeckBackupManager
@@ -58,30 +60,66 @@ class DeckRepository(
         val dbRes = dbReader.readRecentChats(pkg, limit = 150)
         val seen = db.seenChatDao().getByPackage(pkg)
 
+        // Purge any stale useless / system / synthetic notification entries from seen_chats
+        val uselessKeys = seen
+            .filter { isUselessPickerEntry(it.chatJid, it.displayName, it.lastMessagePreview, it.lastTimestamp, it.source) }
+            .map { it.chatKey }
+        if (uselessKeys.isNotEmpty()) {
+            db.seenChatDao().deleteByKeys(uselessKeys)
+        }
+        val uselessSet = uselessKeys.toHashSet()
+        val validSeen = seen
+            .filterNot { it.chatKey in uselessSet }
+            .map { it.copy(lastMessagePreview = sanitizePickerPreview(it.lastMessagePreview)) }
+
+        val hiddenKeys = runCatching {
+            settingsRepository.settingsFlow.first().hiddenPickerKeys
+        }.getOrDefault(emptySet())
+
         return when (dbRes) {
             is DbReadResult.Success -> {
                 val merged = LinkedHashMap<String, SeenChatEntity>()
-                dbRes.data.forEach { merged[it.chatKey] = it }
-                seen.forEach { s ->
+                dbRes.data
+                    .filterNot { isUselessPickerEntry(it.chatJid, it.displayName, it.lastMessagePreview, it.lastTimestamp, it.source) }
+                    .forEach { merged[it.chatKey] = it }
+
+                val canonicalNames = merged.values
+                    .mapTo(HashSet()) { it.displayName.trim().lowercase() }
+
+                validSeen.forEach { s ->
+                    if (s.source == "NOTIFICATION" && s.displayName.trim().lowercase() in canonicalNames) {
+                        return@forEach
+                    }
                     val existing = merged[s.chatKey]
                     if (existing == null || s.lastTimestamp > existing.lastTimestamp) {
                         merged[s.chatKey] = s
                     }
                 }
-                db.seenChatDao().upsertAll(merged.values.toList())
+                if (merged.isNotEmpty()) {
+                    db.seenChatDao().upsertAll(merged.values.toList())
+                }
                 PickerSourceResult(
-                    chats = merged.values.sortedByDescending { it.lastTimestamp },
+                    chats = merged.values
+                        .filterNot { it.chatKey in hiddenKeys }
+                        .sortedByDescending { it.lastTimestamp },
                     diagnosticNotice = null
                 )
             }
 
             is DbReadResult.Error -> {
                 PickerSourceResult(
-                    chats = seen.sortedByDescending { it.lastTimestamp },
+                    chats = validSeen
+                        .filterNot { it.chatKey in hiddenKeys }
+                        .sortedByDescending { it.lastTimestamp },
                     diagnosticNotice = dbRes.userMessage
                 )
             }
         }
+    }
+
+    suspend fun removePickerChat(chatKey: String) {
+        db.seenChatDao().deleteByKey(chatKey)
+        settingsRepository.hidePickerChatKey(chatKey)
     }
 
     suspend fun addChatsToDeck(candidates: List<SeenChatEntity>): Int {
@@ -93,6 +131,7 @@ class DeckRepository(
 
         for (candidate in candidates) {
             val chatKey = buildChatKey(candidate.packageName, candidate.chatJid)
+            settingsRepository.unhidePickerChatKey(chatKey)
             if (db.deckChatDao().getByKey(chatKey) != null) continue
             order += 1
             val inserted = db.deckChatDao().insertIfAbsent(
@@ -175,6 +214,45 @@ class DeckRepository(
         if (deleteHistory) {
             db.chatMessageDao().deleteAll()
         }
+    }
+
+    private val lastStatusSyncByChat = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    suspend fun syncRecentDeliveryStatuses(chat: DeckChatEntity) {
+        val now = System.currentTimeMillis()
+        val lastSync = lastStatusSyncByChat[chat.chatKey] ?: 0L
+        if (now - lastSync < 10_000L) return
+        lastStatusSyncByChat[chat.chatKey] = now
+
+        val recent = db.chatMessageDao().getMessagesForChat(chat.chatKey)
+            .takeLast(25)
+            .filter { it.fromMe && (it.deliveryStatus == "SENT" || it.deliveryStatus == "DELIVERED" || it.deliveryStatus == "SENDING") }
+        if (recent.isEmpty()) return
+
+        val res = dbReader.readChatHistory(chat.packageName, chat.chatJid, limit = 30)
+        if (res !is DbReadResult.Success || res.data.isEmpty()) return
+
+        val dbMsgs = res.data.filter { it.fromMe }
+        for (local in recent) {
+            val match = dbMsgs.firstOrNull {
+                it.messageId == local.messageId ||
+                    it.messageId == local.whatsappMessageId ||
+                    (local.text.isNotBlank() && it.text == local.text && kotlin.math.abs(it.timestamp - local.timestamp) < 30_000L)
+            } ?: continue
+            if (match.deliveryStatus != local.deliveryStatus && statusRank(match.deliveryStatus) > statusRank(local.deliveryStatus)) {
+                db.chatMessageDao().linkWhatsAppMessageId(local.messageKey, match.messageId, match.deliveryStatus)
+            }
+        }
+    }
+
+    private fun statusRank(s: String): Int = when (s.uppercase()) {
+        "FAILED" -> 0
+        "SENDING" -> 1
+        "SENT_WITHOUT_QUOTE" -> 2
+        "SENT" -> 3
+        "DELIVERED" -> 4
+        "READ" -> 5
+        else -> 0
     }
 
     suspend fun setExpanded(chatKey: String, expanded: Boolean) {

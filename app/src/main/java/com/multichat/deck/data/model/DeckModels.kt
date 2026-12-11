@@ -91,3 +91,96 @@ fun normalizePhoneToJid(countryCode: String, rawNumber: String): String {
     val combined = if (num.startsWith(cc) && cc.isNotEmpty()) num else "$cc$num"
     return "${combined}@s.whatsapp.net"
 }
+
+fun contactToJid(defaultCountryCode: String, rawNumber: String): String {
+    val trimmed = rawNumber.trim()
+    return if (trimmed.startsWith("+")) {
+        normalizePhoneToJid("", trimmed)
+    } else if (trimmed.startsWith("0") && defaultCountryCode.isNotBlank()) {
+        normalizePhoneToJid(defaultCountryCode, trimmed)
+    } else {
+        normalizePhoneToJid("", trimmed)
+    }
+}
+
+private val PHONE_LOCAL_REGEX = Regex("^[0-9]{6,17}$")
+private val GROUP_LOCAL_REGEX = Regex("^[0-9-]{6,32}$")
+private val LID_LOCAL_REGEX = Regex("^[0-9]{5,24}$")
+private val COUNT_NEW_MSGS_REGEX = Regex("^\\d+\\s+new\\s+messages?$")
+private val MULTI_CHAT_SUMMARY_REGEX = Regex("^\\d+\\s+messages?\\s+from\\s+\\d+\\s+chats?$")
+
+fun isValidWhatsAppChatJid(jid: String): Boolean {
+    val trimmed = jid.trim().lowercase()
+    if (trimmed.isEmpty() || !trimmed.contains("@")) return false
+    if (trimmed == "status@broadcast" || trimmed == "0@s.whatsapp.net" || trimmed == "server@s.whatsapp.net") {
+        return false
+    }
+    if (trimmed.endsWith("@broadcast") || trimmed.endsWith("@newsletter") || trimmed.endsWith("@call") || trimmed.endsWith("@temp")) {
+        return false
+    }
+    val local = trimmed.substringBefore("@")
+    return when {
+        trimmed.endsWith("@s.whatsapp.net") -> PHONE_LOCAL_REGEX.matches(local)
+        trimmed.endsWith("@g.us") -> GROUP_LOCAL_REGEX.matches(local)
+        trimmed.endsWith("@lid") -> LID_LOCAL_REGEX.matches(local)
+        else -> false
+    }
+}
+
+fun isUselessNotificationText(title: String, text: String): Boolean {
+    val lowerTitle = title.trim().lowercase()
+    val lowerText = text.trim().lowercase()
+    if (lowerTitle in setOf("whatsapp", "whatsapp business", "status", "you", "whatsapp web")) return true
+    if (lowerText.contains("checking for new messages")) return true
+    if (lowerText.contains("backing up messages") || lowerText.contains("backup in progress")) return true
+    if (lowerText.contains("whatsapp web is currently active")) return true
+    if (lowerText.contains("restoring media") || lowerText.contains("finished backup")) return true
+    if (COUNT_NEW_MSGS_REGEX.matches(lowerText)) return true
+    if (MULTI_CHAT_SUMMARY_REGEX.matches(lowerText)) return true
+    if (lowerText in setOf(
+            "missed voice call",
+            "missed video call",
+            "incoming voice call",
+            "incoming video call",
+            "ongoing voice call",
+            "ongoing video call"
+        )
+    ) {
+        return true
+    }
+    return false
+}
+
+fun sanitizePickerPreview(raw: String): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return ""
+    val lower = trimmed.lowercase()
+    if (lower.contains("messages and calls are end-to-end encrypted") ||
+        lower.contains("waiting for this message") ||
+        lower.contains("checking for new messages") ||
+        lower.contains("tap to learn more") ||
+        COUNT_NEW_MSGS_REGEX.matches(lower) ||
+        MULTI_CHAT_SUMMARY_REGEX.matches(lower)
+    ) {
+        return ""
+    }
+    return trimmed
+}
+
+fun isUselessPickerEntry(
+    chatJid: String,
+    displayName: String,
+    lastMessagePreview: String,
+    lastTimestamp: Long,
+    source: String
+): Boolean {
+    if (!isValidWhatsAppChatJid(chatJid)) return true
+    val cleanName = displayName.trim()
+    if (cleanName.isEmpty()) return true
+    if (cleanName.lowercase() in setOf("whatsapp", "whatsapp business", "status", "you")) return true
+    if (isUselessNotificationText(cleanName, lastMessagePreview)) return true
+    if (chatJid.endsWith("@lid") && lastTimestamp <= 0L && lastMessagePreview.isBlank()) return true
+    if (source == "NOTIFICATION" && lastMessagePreview.isBlank()) return true
+    return false
+}
+

@@ -7,6 +7,7 @@ import com.multichat.deck.MultiChatApp
 import com.multichat.deck.data.db.SeenChatEntity
 import com.multichat.deck.data.model.WhatsAppPackages
 import com.multichat.deck.data.model.buildChatKey
+import com.multichat.deck.data.model.contactToJid
 import com.multichat.deck.data.model.normalizePhoneToJid
 import com.multichat.deck.data.repo.ContactsHelper
 import com.multichat.deck.data.repo.PhoneContactItem
@@ -120,8 +121,9 @@ class AddChatViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun toggleContactSelection(contact: PhoneContactItem) {
-        val pkg = _uiState.value.contactsTargetPkg
-        val jid = normalizePhoneToJid("", contact.phoneNumber)
+        val st = _uiState.value
+        val pkg = st.contactsTargetPkg
+        val jid = contactToJid(st.manualCountryCode, contact.phoneNumber)
         val chatKey = buildChatKey(pkg, jid)
         val entity = SeenChatEntity(
             chatKey = chatKey,
@@ -134,6 +136,20 @@ class AddChatViewModel(application: Application) : AndroidViewModel(application)
             source = "CONTACTS"
         )
         toggleChatSelection(entity)
+    }
+
+    fun deletePickerChat(item: SeenChatEntity) {
+        _uiState.update { st ->
+            st.copy(
+                waChats = st.waChats.filterNot { it.chatKey == item.chatKey },
+                w4bChats = st.w4bChats.filterNot { it.chatKey == item.chatKey },
+                selectedChatKeys = st.selectedChatKeys - item.chatKey,
+                selectedItemsMap = st.selectedItemsMap - item.chatKey
+            )
+        }
+        viewModelScope.launch {
+            repo.removePickerChat(item.chatKey)
+        }
     }
 
     fun updateManualCountryCode(value: String) {

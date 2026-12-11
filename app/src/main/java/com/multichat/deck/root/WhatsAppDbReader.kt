@@ -7,6 +7,9 @@ import com.multichat.deck.data.db.SeenChatEntity
 import com.multichat.deck.data.model.MessageType
 import com.multichat.deck.data.model.buildChatKey
 import com.multichat.deck.data.model.buildMessageKey
+import com.multichat.deck.data.model.isUselessPickerEntry
+import com.multichat.deck.data.model.isValidWhatsAppChatJid
+import com.multichat.deck.data.model.sanitizePickerPreview
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -103,12 +106,12 @@ class WhatsAppDbReader(private val context: Context) {
                     }
                     if ("jid" in cols && nameCol != null) {
                         db.rawQuery(
-                            "SELECT jid, COALESCE(NULLIF($nameCol, ''), wa_name, jid) FROM wa_contacts WHERE jid IS NOT NULL",
+                            "SELECT jid, COALESCE(NULLIF($nameCol, ''), NULLIF(wa_name, '')) FROM wa_contacts WHERE jid IS NOT NULL",
                             null
                         ).use { c ->
                             while (c.moveToNext()) {
                                 val jid = c.getString(0) ?: continue
-                                val name = c.getString(1)?.takeIf { it.isNotBlank() } ?: continue
+                                val name = c.getString(1)?.takeIf { it.isNotBlank() && it != jid } ?: continue
                                 map[jid] = name
                             }
                         }
@@ -168,11 +171,13 @@ class WhatsAppDbReader(private val context: Context) {
         val lastMsgIdCol = if ("last_message_row_id" in chatCols) "c.last_message_row_id" else null
 
         val textCol = listOf("text_data", "data").firstOrNull { it in msgCols }
+        val msgTypeFilter = if ("message_type" in msgCols) "AND COALESCE(m.message_type, 0) NOT IN (7, 10, 36, 64)" else ""
         val previewSelect = if (msgTable != null && lastMsgIdCol != null && textCol != null) {
-            "(SELECT m.$textCol FROM $msgTable m WHERE m._id = $lastMsgIdCol LIMIT 1)"
+            "(SELECT m.$textCol FROM $msgTable m WHERE m._id = $lastMsgIdCol $msgTypeFilter LIMIT 1)"
         } else {
             "''"
         }
+        val hiddenFilter = if ("hidden" in chatCols) "AND COALESCE(c.hidden, 0) = 0" else ""
 
         val sql = """
             SELECT $jidExpr AS chat_jid,
@@ -182,20 +187,28 @@ class WhatsAppDbReader(private val context: Context) {
             FROM chat c
             JOIN jid j ON c.jid_row_id = j._id
             WHERE ($jidExpr LIKE '%@s.whatsapp.net' OR $jidExpr LIKE '%@g.us' OR $jidExpr LIKE '%@lid')
+              AND $jidExpr != '0@s.whatsapp.net'
+              AND $jidExpr != 'server@s.whatsapp.net'
+              $hiddenFilter
             ORDER BY c.$sortCol DESC
             LIMIT ?
         """.trimIndent()
 
-        val items = mutableListOf<SeenChatEntity>()
+        val rawItems = mutableListOf<SeenChatEntity>()
         db.rawQuery(sql, arrayOf(limit.toString())).use { c ->
             while (c.moveToNext()) {
                 val jid = c.getString(0) ?: continue
+                if (!isValidWhatsAppChatJid(jid)) continue
                 val subject = c.getString(1)?.takeIf { it.isNotBlank() }
                 val ts = c.getLong(2)
-                val preview = c.getString(3).orEmpty()
+                val preview = sanitizePickerPreview(c.getString(3).orEmpty())
                 val isGroup = jid.endsWith("@g.us")
-                val name = subject ?: contactNames[jid] ?: jid.substringBefore("@")
-                items.add(
+                val resolvedName = subject ?: contactNames[jid]
+                if (jid.endsWith("@lid") && resolvedName == null && preview.isBlank()) continue
+                if (ts <= 0L && preview.isBlank() && resolvedName == null) continue
+                val name = resolvedName ?: jid.substringBefore("@")
+                if (isUselessPickerEntry(jid, name, preview, ts, "WHATSAPP_DB")) continue
+                rawItems.add(
                     SeenChatEntity(
                         chatKey = buildChatKey(pkg, jid),
                         packageName = pkg,
@@ -208,6 +221,13 @@ class WhatsAppDbReader(private val context: Context) {
                     )
                 )
             }
+        }
+        // Drop @lid rows that duplicate a canonical @s.whatsapp.net contact chat
+        val primaryNames = rawItems
+            .filter { it.chatJid.endsWith("@s.whatsapp.net") && it.displayName != it.chatJid.substringBefore("@") }
+            .mapTo(HashSet()) { it.displayName.trim().lowercase() }
+        val items = rawItems.filterNot { item ->
+            item.chatJid.endsWith("@lid") && item.displayName.trim().lowercase() in primaryNames
         }
         return DbReadResult.Success(items, "modern(chat+jid+${msgTable ?: "none"})")
     }
@@ -236,15 +256,17 @@ class WhatsAppDbReader(private val context: Context) {
         ).use { c ->
             while (c.moveToNext()) {
                 val jid = c.getString(0) ?: continue
-                if (!jid.endsWith("@s.whatsapp.net") && !jid.endsWith("@g.us")) continue
+                if (!isValidWhatsAppChatJid(jid)) continue
                 val subject = c.getString(1)?.takeIf { it.isNotBlank() }
                 val ts = c.getLong(2)
+                val name = subject ?: contactNames[jid] ?: jid.substringBefore("@")
+                if (isUselessPickerEntry(jid, name, "", ts, "WHATSAPP_DB")) continue
                 items.add(
                     SeenChatEntity(
                         chatKey = buildChatKey(pkg, jid),
                         packageName = pkg,
                         chatJid = jid,
-                        displayName = subject ?: contactNames[jid] ?: jid.substringBefore("@"),
+                        displayName = name,
                         isGroup = jid.endsWith("@g.us"),
                         lastMessagePreview = "",
                         lastTimestamp = ts,
@@ -316,6 +338,7 @@ class WhatsAppDbReader(private val context: Context) {
         } else {
             "NULL"
         }
+        val statusCol = if ("status" in mCols) "m.status" else "4"
         val mediaJoin = if ("message_media" in tables) "LEFT JOIN message_media mm ON mm.message_row_id = m._id" else ""
         val mediaCols = if ("message_media" in tables) getColumns(db, "message_media") else emptySet()
         val sizeExpr = if ("file_size" in mediaCols) "mm.file_size" else "NULL"
@@ -329,7 +352,8 @@ class WhatsAppDbReader(private val context: Context) {
                    $typeCol,
                    $senderExpr,
                    $captionCol,
-                   $sizeExpr
+                   $sizeExpr,
+                   $statusCol
             FROM message m
             JOIN chat c ON m.chat_row_id = c._id
             JOIN jid j ON c.jid_row_id = j._id
@@ -353,6 +377,7 @@ class WhatsAppDbReader(private val context: Context) {
                     ?: if (fromMe) "me" else chatJid
                 val caption = c.getString(6)?.takeIf { it.isNotBlank() }
                 val sizeBytes = if (!c.isNull(7)) c.getLong(7) else null
+                val waStatus = if (!c.isNull(8)) c.getInt(8) else 4
                 val mappedType = mapWaTypeCode(waType)
                 val isDeleted = waType == 15
                 list.add(
@@ -370,8 +395,9 @@ class WhatsAppDbReader(private val context: Context) {
                         mediaSizeBytes = sizeBytes,
                         timestamp = ts,
                         fromMe = fromMe,
-                        deliveryStatus = if (fromMe) "SENT" else "NONE",
-                        isDeleted = isDeleted
+                        deliveryStatus = mapWaStatusCode(waStatus, fromMe),
+                        isDeleted = isDeleted,
+                        whatsappMessageId = msgId
                     )
                 )
             }
@@ -398,9 +424,10 @@ class WhatsAppDbReader(private val context: Context) {
         val captionCol = if ("media_caption" in cols) "media_caption" else "NULL"
         val sizeCol = if ("media_size" in cols) "media_size" else "NULL"
         val resourceCol = if ("remote_resource" in cols) "remote_resource" else "NULL"
+        val statusCol = if ("status" in cols) "status" else "4"
 
         val sql = """
-            SELECT key_id, key_from_me, timestamp, $textCol, $typeCol, $resourceCol, $captionCol, $sizeCol
+            SELECT key_id, key_from_me, timestamp, $textCol, $typeCol, $resourceCol, $captionCol, $sizeCol, $statusCol
             FROM messages
             WHERE key_remote_jid = ?
             ORDER BY timestamp DESC
@@ -420,6 +447,7 @@ class WhatsAppDbReader(private val context: Context) {
                     ?: if (fromMe) "me" else chatJid
                 val caption = c.getString(6)?.takeIf { it.isNotBlank() }
                 val sizeBytes = if (!c.isNull(7)) c.getLong(7) else null
+                val waStatus = if (!c.isNull(8)) c.getInt(8) else 4
                 val mappedType = mapWaTypeCode(waType)
                 val isDeleted = waType == 15
                 list.add(
@@ -437,13 +465,24 @@ class WhatsAppDbReader(private val context: Context) {
                         mediaSizeBytes = sizeBytes,
                         timestamp = ts,
                         fromMe = fromMe,
-                        deliveryStatus = if (fromMe) "SENT" else "NONE",
-                        isDeleted = isDeleted
+                        deliveryStatus = mapWaStatusCode(waStatus, fromMe),
+                        isDeleted = isDeleted,
+                        whatsappMessageId = msgId
                     )
                 )
             }
         }
         return DbReadResult.Success(list.sortedBy { it.timestamp }, "legacy(messages)")
+    }
+
+    private fun mapWaStatusCode(code: Int, fromMe: Boolean): String {
+        if (!fromMe) return "NONE"
+        return when (code) {
+            0 -> "SENDING"
+            5 -> "DELIVERED"
+            8, 13, 17 -> "READ"
+            else -> "SENT"
+        }
     }
 
     private fun mapWaTypeCode(code: Int): MessageType = when (code) {

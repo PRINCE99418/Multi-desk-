@@ -202,6 +202,12 @@ class SendQueueManager(
         )
         db.chatMessageDao().upsert(pendingMsg)
 
+        // Immediately remove the composer tag like WhatsApp once the bubble is inserted in chat_messages
+        // (if delivery fails, the bubble itself displays the Failed status + Retry button).
+        if (tag != null) {
+            db.taggedReplyDao().deleteByKey(tag.tagKey)
+        }
+
         val response = transport.send(
             pkg = chat.packageName,
             chatJid = chat.chatJid,
@@ -234,15 +240,9 @@ class SendQueueManager(
                     )
                 )
             }
-            if (tag != null) {
-                db.taggedReplyDao().deleteByKey(tag.tagKey)
-            }
         } else {
             val err = response.error ?: "Send failed"
             db.chatMessageDao().updateDeliveryStatus(msgKey, DeliveryStatus.FAILED.name, err)
-            if (tag != null) {
-                db.taggedReplyDao().updateStatus(tag.tagKey, TagSendStatus.FAILED.name, err)
-            }
         }
 
         db.bridgeLogDao().insert(

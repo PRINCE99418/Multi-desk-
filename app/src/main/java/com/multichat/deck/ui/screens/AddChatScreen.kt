@@ -4,7 +4,9 @@ import android.Manifest
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,6 +15,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -21,9 +24,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -37,12 +44,17 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDirection
@@ -52,17 +64,18 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.multichat.deck.data.db.SeenChatEntity
 import com.multichat.deck.data.model.WhatsAppPackages
 import com.multichat.deck.data.model.buildChatKey
-import com.multichat.deck.data.model.normalizePhoneToJid
+import com.multichat.deck.data.model.contactToJid
 import com.multichat.deck.ui.theme.EmeraldPrimary
 import com.multichat.deck.ui.viewmodel.AddChatViewModel
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun AddChatScreen(
     viewModel: AddChatViewModel,
     onBack: () -> Unit
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    var chatPendingDelete by remember { mutableStateOf<SeenChatEntity?>(null) }
 
     BackHandler { onBack() }
 
@@ -109,6 +122,7 @@ fun AddChatScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
+                .imePadding()
         ) {
             val tabs = listOf("WhatsApp", "Business", "Contacts", "Enter number")
             TabRow(selectedTabIndex = state.selectedTab) {
@@ -127,6 +141,13 @@ fun AddChatScreen(
                     value = state.searchQuery,
                     onValueChange = { viewModel.updateSearch(it) },
                     leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                    trailingIcon = {
+                        if (state.searchQuery.isNotEmpty()) {
+                            IconButton(onClick = { viewModel.updateSearch("") }) {
+                                Icon(Icons.Default.Close, contentDescription = "Clear search")
+                            }
+                        }
+                    },
                     placeholder = { Text("Search name, number, or group...") },
                     singleLine = true,
                     modifier = Modifier
@@ -144,7 +165,8 @@ fun AddChatScreen(
                     loading = state.waLoading,
                     selectedKeys = state.selectedChatKeys,
                     existingDeckKeys = state.existingDeckKeys,
-                    onToggle = { viewModel.toggleChatSelection(it) }
+                    onToggle = { viewModel.toggleChatSelection(it) },
+                    onRequestDelete = { chatPendingDelete = it }
                 )
 
                 1 -> PackageChatsList(
@@ -154,7 +176,8 @@ fun AddChatScreen(
                     loading = state.w4bLoading,
                     selectedKeys = state.selectedChatKeys,
                     existingDeckKeys = state.existingDeckKeys,
-                    onToggle = { viewModel.toggleChatSelection(it) }
+                    onToggle = { viewModel.toggleChatSelection(it) },
+                    onRequestDelete = { chatPendingDelete = it }
                 )
 
                 2 -> {
@@ -199,8 +222,12 @@ fun AddChatScreen(
                                 }
                             }
                             LazyColumn(modifier = Modifier.fillMaxSize()) {
-                                items(filteredContacts, key = { "${it.id}_${it.phoneNumber}" }) { c ->
-                                    val jid = normalizePhoneToJid("", c.phoneNumber)
+                                items(
+                                    items = filteredContacts,
+                                    key = { "${it.id}_${it.phoneNumber}" },
+                                    contentType = { "contact_picker_item" }
+                                ) { c ->
+                                    val jid = contactToJid(state.manualCountryCode, c.phoneNumber)
                                     val key = buildChatKey(state.contactsTargetPkg, jid)
                                     val alreadyAdded = key in state.existingDeckKeys
                                     val checked = key in state.selectedChatKeys
@@ -300,8 +327,48 @@ fun AddChatScreen(
             }
         }
     }
+
+    chatPendingDelete?.let { target ->
+        AlertDialog(
+            onDismissRequest = { chatPendingDelete = null },
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.DeleteOutline,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error
+                )
+            },
+            title = { Text("Delete chat from list?") },
+            text = {
+                Text(
+                    "Remove \"${target.displayName}\" from the Add Chat list? Your actual WhatsApp chat will not be affected."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.deletePickerChat(target)
+                        chatPendingDelete = null
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    ),
+                    modifier = Modifier.testTag("confirm_delete_picker_chat")
+                ) {
+                    Text("Delete")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { chatPendingDelete = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PackageChatsList(
     chats: List<SeenChatEntity>,
@@ -310,8 +377,10 @@ private fun PackageChatsList(
     loading: Boolean,
     selectedKeys: Set<String>,
     existingDeckKeys: Set<String>,
-    onToggle: (SeenChatEntity) -> Unit
+    onToggle: (SeenChatEntity) -> Unit,
+    onRequestDelete: (SeenChatEntity) -> Unit
 ) {
+    val haptic = LocalHapticFeedback.current
     val filtered = remember(chats, query) {
         val q = query.trim().lowercase()
         if (q.isEmpty()) chats
@@ -353,15 +422,34 @@ private fun PackageChatsList(
                 )
             }
         } else {
+            Text(
+                text = "Tap to select • Long press a chat to delete from this list",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 2.dp)
+            )
             LazyColumn(modifier = Modifier.fillMaxSize()) {
-                items(filtered, key = { it.chatKey }) { item ->
+                items(
+                    items = filtered,
+                    key = { it.chatKey },
+                    contentType = { "picker_chat_item" }
+                ) { item ->
                     val alreadyAdded = item.chatKey in existingDeckKeys
                     val selected = item.chatKey in selectedKeys
+                    val subtitle = item.lastMessagePreview.ifBlank {
+                        if (item.isGroup) "WhatsApp Group" else "+${item.chatJid.substringBefore("@")}"
+                    }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable(enabled = !alreadyAdded) { onToggle(item) }
+                            .combinedClickable(
+                                onClick = { if (!alreadyAdded) onToggle(item) },
+                                onLongClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onRequestDelete(item)
+                                }
+                            )
                             .padding(horizontal = 12.dp, vertical = 8.dp)
                             .testTag("picker_item_${item.chatJid}")
                     ) {
@@ -396,7 +484,7 @@ private fun PackageChatsList(
                                 }
                             }
                             Text(
-                                text = item.lastMessagePreview.ifBlank { item.chatJid },
+                                text = subtitle,
                                 style = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Content),
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,

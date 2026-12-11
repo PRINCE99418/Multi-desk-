@@ -291,7 +291,8 @@ fun DeckScreen(
                 ) {
                     items(
                         items = state.visibleChats,
-                        key = { it.chatKey }
+                        key = { it.chatKey },
+                        contentType = { "deck_chat_card" }
                     ) { chat ->
                         val tags = state.tagsByChat[chat.chatKey].orEmpty()
                         val mergedQr = state.globalQuickReplies + state.chatQuickReplies[chat.chatKey].orEmpty()
@@ -303,7 +304,7 @@ fun DeckScreen(
                             hapticsEnabled = state.settings.hapticsEnabled,
                             reorderMode = state.reorderMode,
                             historyLimit = state.settings.historyLimitPerChat,
-                            messagesFlowProvider = { key, limit -> viewModel.observeMessages(key, limit) },
+                            messagesFlowProvider = viewModel::observeMessages,
                             onToggleExpand = { viewModel.toggleExpand(chat) },
                             onMoveUp = { viewModel.moveChat(chat.chatKey, -1) },
                             onMoveDown = { viewModel.moveChat(chat.chatKey, 1) },
@@ -320,15 +321,15 @@ fun DeckScreen(
                                 chatPendingRemoval = chat
                             },
                             onMainDraftChange = { viewModel.updateMainDraft(chat.chatKey, it) },
-                            onSendMainReply = { viewModel.sendMainReply(chat) },
+                            onSendMainReply = { txt -> viewModel.sendMainReply(chat, txt) },
                             onInputFocusChanged = { focused -> viewModel.onChatInputFocusChanged(chat.chatKey, focused) },
                             onTagMessage = { msg -> viewModel.tagMessage(chat.chatKey, msg) },
                             onUpdateTagDraft = { tagKey, txt -> viewModel.updateTagDraft(tagKey, txt) },
                             onRemoveTag = { tagKey -> viewModel.removeTag(tagKey) },
-                            onSendSingleTag = { tag -> viewModel.sendSingleTag(chat, tag) },
-                            onSendAllTags = { viewModel.sendAllTags(chat, tags) },
+                            onSendSingleTag = { tag, txt -> viewModel.sendSingleTag(chat, tag, txt) },
+                            onSendAllTags = { updatedTags -> viewModel.sendAllTags(chat, updatedTags) },
                             onRetryFailedMessage = { msg -> viewModel.retryFailedMessage(chat, msg) },
-                            onInsertQuickReply = { body -> viewModel.insertQuickReplyIntoDraft(chat, body) }
+                            onInsertQuickReply = { updatedDraft -> viewModel.updateMainDraft(chat.chatKey, updatedDraft) }
                         )
                     }
                 }

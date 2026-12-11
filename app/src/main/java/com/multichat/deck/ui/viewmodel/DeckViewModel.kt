@@ -19,6 +19,7 @@ import com.multichat.deck.data.repo.TagAddResult
 import com.multichat.deck.domain.BatchValidationResult
 import com.multichat.deck.root.RootShellHelper
 import com.multichat.deck.service.FloatingDeckService
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -27,8 +28,10 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import java.util.concurrent.ConcurrentHashMap
 
 data class DeckCounters(
     val total: Int = 0,
@@ -70,6 +73,7 @@ class DeckViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _notices = MutableSharedFlow<DeckUiNotice>(extraBufferCapacity = 16)
     val notices: SharedFlow<DeckUiNotice> = _notices.asSharedFlow()
+    private val messageFlowCache = ConcurrentHashMap<Pair<String, Int>, Flow<List<ChatMessageEntity>>>()
 
     val uiState: StateFlow<DeckUiState> = combine(
         repo.deckChatsFlow,
@@ -126,7 +130,7 @@ class DeckViewModel(application: Application) : AndroidViewModel(application) {
             focusedChatKey = focusedKey,
             reorderMode = isReorder
         )
-    }.stateIn(
+    }.flowOn(Dispatchers.Default).stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5000),
         initialValue = DeckUiState()
@@ -188,7 +192,9 @@ class DeckViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun observeMessages(chatKey: String, limit: Int): Flow<List<ChatMessageEntity>> {
-        return repo.observeMessagesForChat(chatKey, limit)
+        return messageFlowCache.getOrPut(chatKey to limit) {
+            repo.observeMessagesForChat(chatKey, limit)
+        }
     }
 
     fun setFilter(filter: DeckFilter) {
@@ -200,8 +206,12 @@ class DeckViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleExpand(chat: DeckChatEntity) {
+        val expanding = !chat.isExpanded
         viewModelScope.launch {
-            repo.setExpanded(chat.chatKey, !chat.isExpanded)
+            repo.setExpanded(chat.chatKey, expanding)
+            if (expanding) {
+                repo.syncRecentDeliveryStatuses(chat)
+            }
         }
     }
 
@@ -281,9 +291,12 @@ class DeckViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { repo.removeTag(tagKey) }
     }
 
-    fun sendMainReply(chat: DeckChatEntity) {
-        val text = chat.mainDraft.trim()
+    fun sendMainReply(chat: DeckChatEntity, textOverride: String? = null) {
+        val text = (textOverride ?: chat.mainDraft).trim()
         if (text.isEmpty()) return
+        viewModelScope.launch {
+            repo.updateMainDraft(chat.chatKey, "")
+        }
         repo.sendMainReply(chat, text)
         if (uiState.value.settings.jumpToNextNeedsReply) {
             val next = uiState.value.visibleChats.firstOrNull {
@@ -295,8 +308,9 @@ class DeckViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun sendSingleTag(chat: DeckChatEntity, tag: TaggedReplyEntity) {
-        repo.sendSingleTag(chat, tag)
+    fun sendSingleTag(chat: DeckChatEntity, tag: TaggedReplyEntity, draftOverride: String? = null) {
+        val effectiveTag = if (draftOverride != null) tag.copy(draftText = draftOverride) else tag
+        repo.sendSingleTag(chat, effectiveTag)
     }
 
     fun sendAllTags(chat: DeckChatEntity, tags: List<TaggedReplyEntity>) {

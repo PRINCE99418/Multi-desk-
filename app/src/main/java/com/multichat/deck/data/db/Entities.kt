@@ -59,7 +59,8 @@ data class ChatMessageEntity(
     val isDeleted: Boolean = false,
     val isEdited: Boolean = false,
     val reactionEmoji: String? = null,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val whatsappMessageId: String? = null
 )
 
 @Entity(

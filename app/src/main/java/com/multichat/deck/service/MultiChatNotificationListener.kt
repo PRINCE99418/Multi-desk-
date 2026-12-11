@@ -10,6 +10,7 @@ import android.service.notification.StatusBarNotification
 import com.multichat.deck.bridge.BridgeEvent
 import com.multichat.deck.bridge.DeckEventIngestor
 import com.multichat.deck.data.model.WhatsAppPackages
+import com.multichat.deck.data.model.isUselessNotificationText
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -61,6 +62,7 @@ object NotificationReplyBridge {
 class MultiChatNotificationListener : NotificationListenerService() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val recentNotifications = ConcurrentHashMap<String, Long>()
 
     override fun onListenerConnected() {
         super.onListenerConnected()
@@ -77,6 +79,10 @@ class MultiChatNotificationListener : NotificationListenerService() {
         val pkg = sbn.packageName ?: return
         if (!WhatsAppPackages.isSupported(pkg)) return
 
+        // Ignore summary bundles and ongoing service notifications (calls, backups, WhatsApp Web)
+        if ((notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
+        if ((notification.flags and Notification.FLAG_ONGOING_EVENT) != 0) return
+
         val extras = notification.extras ?: return
         val title = extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)?.toString()
             ?: extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()
@@ -91,17 +97,33 @@ class MultiChatNotificationListener : NotificationListenerService() {
             }
         }
 
-        if (text.isBlank()) return
+        // Only ingest notification body as a fallback when Xposed module is NOT active for this package
+        val xposedActiveForPkg = com.multichat.deck.bridge.BridgeStatusStore.statuses.value[pkg]?.moduleActive == true
+        if (xposedActiveForPkg) return
+
+        val trimmedText = text.trim()
+        if (trimmedText.isEmpty()) return
+        if (isUselessNotificationText(title, trimmedText)) return
+
+        val now = System.currentTimeMillis()
+        val dedupKey = "$pkg|${title.trim()}|$trimmedText"
+        val prevTs = recentNotifications.put(dedupKey, now)
+        if (prevTs != null && (now - prevTs) < 60_000L) return
+        if (recentNotifications.size > 200) {
+            recentNotifications.entries.removeIf { (now - it.value) > 120_000L }
+        }
+
         val isGroup = extras.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION, false)
         val sender = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()
             ?: extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()
             ?: title
 
-        // Derive stable synthetic JID for notification-only fallback chats
+        // Derive fallback JID (DeckEventIngestor resolves to real JID if chat name already exists)
         val cleanKey = title.filter { it.isLetterOrDigit() }.lowercase().ifBlank { "chat" }
         val syntheticJid = if (isGroup) "${cleanKey}@g.us" else "${cleanKey}@s.whatsapp.net"
         val timestamp = sbn.postTime
-        val messageId = "notif_${sbn.id}_${timestamp}"
+        val stableHash = (trimmedText.hashCode() and 0x7fffffff)
+        val messageId = "notif_${sbn.id}_${stableHash}"
 
         scope.launch {
             DeckEventIngestor.create(applicationContext).ingest(
@@ -112,7 +134,7 @@ class MultiChatNotificationListener : NotificationListenerService() {
                     senderJid = syntheticJid,
                     senderName = sender,
                     messageId = messageId,
-                    text = text,
+                    text = trimmedText,
                     timestamp = timestamp
                 ),
                 source = "NOTIFICATION"

@@ -18,6 +18,9 @@ interface DeckChatDao {
     @Query("SELECT * FROM deck_chats WHERE chatKey = :chatKey LIMIT 1")
     suspend fun getByKey(chatKey: String): DeckChatEntity?
 
+    @Query("SELECT * FROM deck_chats WHERE packageName = :pkg AND LOWER(displayName) = LOWER(:name) LIMIT 1")
+    suspend fun findByDisplayName(pkg: String, name: String): DeckChatEntity?
+
     @Query("SELECT COALESCE(MAX(sortOrder), -1) FROM deck_chats")
     suspend fun getMaxSortOrder(): Int
 
@@ -78,8 +81,25 @@ interface ChatMessageDao {
     @Query("SELECT * FROM chat_messages WHERE messageKey = :messageKey LIMIT 1")
     suspend fun getByKey(messageKey: String): ChatMessageEntity?
 
-    @Query("SELECT * FROM chat_messages WHERE packageName = :pkg AND chatJid = :chatJid AND messageId = :messageId LIMIT 1")
+    @Query("SELECT * FROM chat_messages WHERE packageName = :pkg AND chatJid = :chatJid AND (messageId = :messageId OR whatsappMessageId = :messageId) LIMIT 1")
     suspend fun findByMessageId(pkg: String, chatJid: String, messageId: String): ChatMessageEntity?
+
+    @Query(
+        """
+        SELECT * FROM chat_messages
+        WHERE chatKey = :chatKey AND fromMe = :fromMe AND text = :text
+          AND timestamp BETWEEN :minTs AND :maxTs
+        ORDER BY timestamp DESC
+        LIMIT 1
+        """
+    )
+    suspend fun findRecentByText(
+        chatKey: String,
+        fromMe: Boolean,
+        text: String,
+        minTs: Long,
+        maxTs: Long
+    ): ChatMessageEntity?
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertIgnore(message: ChatMessageEntity): Long
@@ -92,6 +112,12 @@ interface ChatMessageDao {
 
     @Query("UPDATE chat_messages SET deliveryStatus = :status, errorMessage = :error WHERE messageKey = :messageKey")
     suspend fun updateDeliveryStatus(messageKey: String, status: String, error: String?)
+
+    @Query("UPDATE chat_messages SET whatsappMessageId = :waMsgId, deliveryStatus = :status, errorMessage = NULL WHERE messageKey = :messageKey")
+    suspend fun linkWhatsAppMessageId(messageKey: String, waMsgId: String, status: String)
+
+    @Query("UPDATE chat_messages SET deliveryStatus = :status, errorMessage = :error WHERE packageName = :pkg AND chatJid = :chatJid AND (messageId = :msgId OR whatsappMessageId = :msgId)")
+    suspend fun updateStatusByAnyId(pkg: String, chatJid: String, msgId: String, status: String, error: String?)
 
     @Query("UPDATE chat_messages SET isDeleted = 1, text = 'This message was deleted' WHERE packageName = :pkg AND chatJid = :chatJid AND messageId = :messageId")
     suspend fun markDeleted(pkg: String, chatJid: String, messageId: String)
@@ -161,11 +187,20 @@ interface SeenChatDao {
     @Query("SELECT * FROM seen_chats WHERE packageName = :pkg ORDER BY lastTimestamp DESC")
     suspend fun getByPackage(pkg: String): List<SeenChatEntity>
 
+    @Query("SELECT * FROM seen_chats WHERE packageName = :pkg AND LOWER(displayName) = LOWER(:name) LIMIT 1")
+    suspend fun findByDisplayName(pkg: String, name: String): SeenChatEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(chat: SeenChatEntity)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(chats: List<SeenChatEntity>)
+
+    @Query("DELETE FROM seen_chats WHERE chatKey = :chatKey")
+    suspend fun deleteByKey(chatKey: String)
+
+    @Query("DELETE FROM seen_chats WHERE chatKey IN (:keys)")
+    suspend fun deleteByKeys(keys: List<String>)
 }
 
 @Dao

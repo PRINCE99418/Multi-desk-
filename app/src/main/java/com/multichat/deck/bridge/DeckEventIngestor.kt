@@ -8,6 +8,10 @@ import com.multichat.deck.data.db.DeckChatEntity
 import com.multichat.deck.data.db.SeenChatEntity
 import com.multichat.deck.data.model.buildChatKey
 import com.multichat.deck.data.model.buildMessageKey
+import com.multichat.deck.data.model.isUselessNotificationText
+import com.multichat.deck.data.model.isUselessPickerEntry
+import com.multichat.deck.data.model.isValidWhatsAppChatJid
+import com.multichat.deck.data.model.sanitizePickerPreview
 import com.multichat.deck.data.prefs.SettingsRepository
 import kotlinx.coroutines.flow.first
 
@@ -46,34 +50,73 @@ class DeckEventIngestor(
 
         when (event) {
             is BridgeEvent.IncomingMessage -> {
-                val chatKey = buildChatKey(event.pkg, event.chatJid)
+                if (source == "NOTIFICATION" && isUselessNotificationText(event.senderName, event.text)) {
+                    return
+                }
+                val resolvedJid = if (source == "NOTIFICATION") {
+                    db.deckChatDao().findByDisplayName(event.pkg, event.senderName)?.chatJid
+                        ?: db.seenChatDao().findByDisplayName(event.pkg, event.senderName)?.chatJid
+                        ?: event.chatJid
+                } else {
+                    event.chatJid
+                }
+                if (!isValidWhatsAppChatJid(resolvedJid)) {
+                    if (source == "XPOSED") {
+                        BridgeStatusStore.markHeartbeat(event.pkg)
+                    }
+                    return
+                }
+                val chatKey = buildChatKey(event.pkg, resolvedJid)
                 val preview = formatPreview(event.type, event.text, event.caption)
-                val displayName = if (event.isGroup) event.chatJid.substringBefore("@") else event.senderName.ifBlank { event.chatJid.substringBefore("@") }
+                val displayName = if (event.isGroup) resolvedJid.substringBefore("@") else event.senderName.ifBlank { resolvedJid.substringBefore("@") }
+
+                val dupWindow = if (source == "NOTIFICATION") 60_000L else 3_000L
+                val existingDup = if (event.text.isNotBlank()) {
+                    db.chatMessageDao().findRecentByText(
+                        chatKey = chatKey,
+                        fromMe = false,
+                        text = event.text,
+                        minTs = event.timestamp - dupWindow,
+                        maxTs = event.timestamp + dupWindow
+                    )
+                } else {
+                    null
+                }
+                if (existingDup != null) {
+                    if (source == "XPOSED") {
+                        BridgeStatusStore.markHeartbeat(event.pkg)
+                    }
+                    return
+                }
 
                 val existingSeen = db.seenChatDao().getByPackage(event.pkg).firstOrNull { it.chatKey == chatKey }
-                db.seenChatDao().upsert(
-                    SeenChatEntity(
-                        chatKey = chatKey,
-                        packageName = event.pkg,
-                        chatJid = event.chatJid,
-                        displayName = existingSeen?.displayName?.takeIf { it.isNotBlank() } ?: displayName,
-                        isGroup = event.isGroup,
-                        lastMessagePreview = preview,
-                        lastTimestamp = event.timestamp,
-                        source = source
+                val finalDisplayName = existingSeen?.displayName?.takeIf { it.isNotBlank() } ?: displayName
+                val cleanPreview = sanitizePickerPreview(preview)
+                if (!isUselessPickerEntry(resolvedJid, finalDisplayName, cleanPreview, event.timestamp, source)) {
+                    db.seenChatDao().upsert(
+                        SeenChatEntity(
+                            chatKey = chatKey,
+                            packageName = event.pkg,
+                            chatJid = resolvedJid,
+                            displayName = finalDisplayName,
+                            isGroup = event.isGroup,
+                            lastMessagePreview = cleanPreview,
+                            lastTimestamp = event.timestamp,
+                            source = source
+                        )
                     )
-                )
+                }
 
-                val msgKey = buildMessageKey(event.pkg, event.chatJid, event.messageId)
+                val msgKey = buildMessageKey(event.pkg, resolvedJid, event.messageId)
                 val quotedMsg = event.quotedMessageId?.let {
-                    db.chatMessageDao().findByMessageId(event.pkg, event.chatJid, it)
+                    db.chatMessageDao().findByMessageId(event.pkg, resolvedJid, it)
                 }
                 val insertedId = db.chatMessageDao().insertIgnore(
                     ChatMessageEntity(
                         messageKey = msgKey,
                         chatKey = chatKey,
                         packageName = event.pkg,
-                        chatJid = event.chatJid,
+                        chatJid = resolvedJid,
                         messageId = event.messageId,
                         senderJid = event.senderJid,
                         senderName = event.senderName.ifBlank { event.senderJid.substringBefore("@") },
@@ -106,12 +149,40 @@ class DeckEventIngestor(
                         db.chatMessageDao().trimChatHistory(chatKey, historyLimit)
                     }
                 }
-                BridgeStatusStore.markHeartbeat(event.pkg)
+                if (source == "XPOSED") {
+                    BridgeStatusStore.markHeartbeat(event.pkg)
+                }
             }
 
             is BridgeEvent.OutgoingMessage -> {
                 val chatKey = buildChatKey(event.pkg, event.chatJid)
                 val preview = formatPreview(event.type, event.text, event.caption)
+
+                // Reconcile against pending/sent local_* message created by SendQueueManager so outgoing replies never double
+                val recentLocal = if (event.text.isNotBlank()) {
+                    db.chatMessageDao().findRecentByText(
+                        chatKey = chatKey,
+                        fromMe = true,
+                        text = event.text,
+                        minTs = event.timestamp - 25_000L,
+                        maxTs = event.timestamp + 25_000L
+                    )
+                } else {
+                    null
+                }
+                if (recentLocal != null) {
+                    val bestStatus = pickHigherStatus(recentLocal.deliveryStatus, event.status)
+                    db.chatMessageDao().linkWhatsAppMessageId(
+                        messageKey = recentLocal.messageKey,
+                        waMsgId = event.messageId,
+                        status = bestStatus
+                    )
+                    if (source == "XPOSED") {
+                        BridgeStatusStore.markHeartbeat(event.pkg)
+                    }
+                    return
+                }
+
                 val msgKey = buildMessageKey(event.pkg, event.chatJid, event.messageId)
                 val quotedMsg = event.quotedMessageId?.let {
                     db.chatMessageDao().findByMessageId(event.pkg, event.chatJid, it)
@@ -134,7 +205,8 @@ class DeckEventIngestor(
                         deliveryStatus = event.status,
                         quotedMessageId = event.quotedMessageId,
                         quotedSenderName = event.quotedSenderName ?: quotedMsg?.senderName,
-                        quotedText = event.quotedText ?: quotedMsg?.text
+                        quotedText = event.quotedText ?: quotedMsg?.text,
+                        whatsappMessageId = event.messageId
                     )
                 )
                 if (insertedId != -1L) {
@@ -152,13 +224,31 @@ class DeckEventIngestor(
                         )
                         db.chatMessageDao().trimChatHistory(chatKey, historyLimit)
                     }
+                } else {
+                    val existing = db.chatMessageDao().findByMessageId(event.pkg, event.chatJid, event.messageId)
+                    if (existing != null) {
+                        val best = pickHigherStatus(existing.deliveryStatus, event.status)
+                        if (best != existing.deliveryStatus) {
+                            db.chatMessageDao().updateDeliveryStatus(existing.messageKey, best, null)
+                        }
+                    }
                 }
-                BridgeStatusStore.markHeartbeat(event.pkg)
+                if (source == "XPOSED") {
+                    BridgeStatusStore.markHeartbeat(event.pkg)
+                }
             }
 
             is BridgeEvent.MessageStatusUpdate -> {
-                val msgKey = buildMessageKey(event.pkg, event.chatJid, event.messageId)
-                db.chatMessageDao().updateDeliveryStatus(msgKey, event.status, null)
+                val existing = db.chatMessageDao().findByMessageId(event.pkg, event.chatJid, event.messageId)
+                if (existing != null) {
+                    val best = pickHigherStatus(existing.deliveryStatus, event.status)
+                    db.chatMessageDao().updateDeliveryStatus(existing.messageKey, best, null)
+                } else {
+                    db.chatMessageDao().updateStatusByAnyId(event.pkg, event.chatJid, event.messageId, event.status, null)
+                }
+                if (source == "XPOSED") {
+                    BridgeStatusStore.markHeartbeat(event.pkg)
+                }
             }
 
             is BridgeEvent.MessageDeleted -> {
@@ -179,19 +269,23 @@ class DeckEventIngestor(
             }
 
             is BridgeEvent.ChatSeen -> {
-                val chatKey = buildChatKey(event.pkg, event.chatJid)
-                db.seenChatDao().upsert(
-                    SeenChatEntity(
-                        chatKey = chatKey,
-                        packageName = event.pkg,
-                        chatJid = event.chatJid,
-                        displayName = event.displayName,
-                        isGroup = event.isGroup,
-                        lastMessagePreview = event.lastPreview,
-                        lastTimestamp = event.timestamp,
-                        source = source
+                if (isValidWhatsAppChatJid(event.chatJid) &&
+                    !isUselessPickerEntry(event.chatJid, event.displayName, event.lastPreview, event.timestamp, source)
+                ) {
+                    val chatKey = buildChatKey(event.pkg, event.chatJid)
+                    db.seenChatDao().upsert(
+                        SeenChatEntity(
+                            chatKey = chatKey,
+                            packageName = event.pkg,
+                            chatJid = event.chatJid,
+                            displayName = event.displayName,
+                            isGroup = event.isGroup,
+                            lastMessagePreview = sanitizePickerPreview(event.lastPreview),
+                            lastTimestamp = event.timestamp,
+                            source = source
+                        )
                     )
-                )
+                }
             }
 
             is BridgeEvent.HookStatusReport -> {
@@ -199,22 +293,37 @@ class DeckEventIngestor(
             }
 
             is BridgeEvent.AddChatFromWhatsAppMenu -> {
-                val chatKey = buildChatKey(event.pkg, event.chatJid)
-                val maxOrder = db.deckChatDao().getMaxSortOrder()
-                db.deckChatDao().insertIfAbsent(
-                    DeckChatEntity(
-                        chatKey = chatKey,
-                        packageName = event.pkg,
-                        chatJid = event.chatJid,
-                        displayName = event.displayName,
-                        isGroup = event.isGroup,
-                        sortOrder = maxOrder + 1
+                if (isValidWhatsAppChatJid(event.chatJid)) {
+                    val chatKey = buildChatKey(event.pkg, event.chatJid)
+                    val maxOrder = db.deckChatDao().getMaxSortOrder()
+                    db.deckChatDao().insertIfAbsent(
+                        DeckChatEntity(
+                            chatKey = chatKey,
+                            packageName = event.pkg,
+                            chatJid = event.chatJid,
+                            displayName = event.displayName,
+                            isGroup = event.isGroup,
+                            sortOrder = maxOrder + 1
+                        )
                     )
-                )
+                }
             }
         }
 
         BridgeEventBus.tryEmit(event)
+    }
+
+    private fun pickHigherStatus(current: String, incoming: String): String {
+        fun rank(s: String): Int = when (s.uppercase()) {
+            "FAILED" -> 0
+            "SENDING" -> 1
+            "SENT_WITHOUT_QUOTE" -> 2
+            "SENT" -> 3
+            "DELIVERED" -> 4
+            "READ" -> 5
+            else -> 0
+        }
+        return if (rank(incoming) >= rank(current)) incoming else current
     }
 
     private fun formatPreview(type: String, text: String, caption: String?): String {

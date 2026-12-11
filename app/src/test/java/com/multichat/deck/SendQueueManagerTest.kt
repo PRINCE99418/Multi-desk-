@@ -179,4 +179,199 @@ class SendQueueManagerTest {
         assertEquals(1, messages.size)
         assertEquals(1, db.deckChatDao().getByKey(chat.chatKey)!!.unreadCount)
     }
+
+    @Test
+    fun `single tagged reply removes tag immediately even when transport fails`() = runBlocking {
+        val transport = SendTransport { _, _, _, _, _, _, _ ->
+            SendResponse(ok = false, error = "Socket timeout")
+        }
+        val queue = SendQueueManager(db, settingsRepo, transport)
+
+        val chat = DeckChatEntity(
+            chatKey = "com.whatsapp:923001112233@s.whatsapp.net",
+            packageName = "com.whatsapp",
+            chatJid = "923001112233@s.whatsapp.net",
+            displayName = "Test"
+        )
+        db.deckChatDao().upsert(chat)
+
+        val tag = TaggedReplyEntity(
+            tagKey = "${chat.chatKey}:M9",
+            chatKey = chat.chatKey,
+            quotedMessageId = "M9",
+            quotedFromMe = false,
+            quotedParticipantJid = chat.chatJid,
+            quotedSenderName = "Test",
+            quotedText = "Question?",
+            draftText = "Answer!"
+        )
+        db.taggedReplyDao().upsert(tag)
+
+        queue.enqueueSingleTag(chat, tag)
+        delay(500L)
+
+        // Tag must be removed from Room immediately so it never gets stuck
+        assertEquals(0, db.taggedReplyDao().getTagsForChat(chat.chatKey).size)
+        // Bubble remains in chat_messages with FAILED status and quote metadata for Retry
+        val messages = db.chatMessageDao().getMessagesForChat(chat.chatKey)
+        assertEquals(1, messages.size)
+        assertEquals("FAILED", messages.first().deliveryStatus)
+        assertEquals("M9", messages.first().quotedMessageId)
+    }
+
+    @Test
+    fun `outgoing bridge event reconciles local message and upgrades ticks without downgrading READ`() = runBlocking {
+        val transport = SendTransport { _, _, _, _, _, _, _ ->
+            SendResponse(ok = true, messageId = "local_ack")
+        }
+        val queue = SendQueueManager(db, settingsRepo, transport)
+        val ingestor = DeckEventIngestor(db, settingsRepo)
+
+        val chat = DeckChatEntity(
+            chatKey = "com.whatsapp:923001112233@s.whatsapp.net",
+            packageName = "com.whatsapp",
+            chatJid = "923001112233@s.whatsapp.net",
+            displayName = "Test"
+        )
+        db.deckChatDao().upsert(chat)
+
+        queue.enqueuePlainReply(chat, "Hello ticks")
+        delay(400L)
+
+        val now = System.currentTimeMillis()
+        ingestor.ingest(
+            BridgeEvent.OutgoingMessage(
+                pkg = "com.whatsapp",
+                chatJid = chat.chatJid,
+                isGroup = false,
+                senderJid = "me",
+                senderName = "You",
+                messageId = "WA_REAL_123",
+                text = "Hello ticks",
+                timestamp = now,
+                status = "SENT"
+            ),
+            source = "XPOSED"
+        )
+
+        var msgs = db.chatMessageDao().getMessagesForChat(chat.chatKey)
+        assertEquals(1, msgs.size)
+        assertEquals("WA_REAL_123", msgs.first().whatsappMessageId)
+        assertEquals("SENT", msgs.first().deliveryStatus)
+
+        ingestor.ingest(
+            BridgeEvent.MessageStatusUpdate(
+                pkg = "com.whatsapp",
+                chatJid = chat.chatJid,
+                messageId = "WA_REAL_123",
+                status = "DELIVERED",
+                timestamp = now + 100
+            ),
+            source = "XPOSED"
+        )
+        assertEquals("DELIVERED", db.chatMessageDao().getMessagesForChat(chat.chatKey).first().deliveryStatus)
+
+        ingestor.ingest(
+            BridgeEvent.MessageStatusUpdate(
+                pkg = "com.whatsapp",
+                chatJid = chat.chatJid,
+                messageId = "WA_REAL_123",
+                status = "READ",
+                timestamp = now + 200
+            ),
+            source = "XPOSED"
+        )
+        assertEquals("READ", db.chatMessageDao().getMessagesForChat(chat.chatKey).first().deliveryStatus)
+
+        // Late SENT event must not downgrade READ back to SENT
+        ingestor.ingest(
+            BridgeEvent.MessageStatusUpdate(
+                pkg = "com.whatsapp",
+                chatJid = chat.chatJid,
+                messageId = "WA_REAL_123",
+                status = "SENT",
+                timestamp = now + 300
+            ),
+            source = "XPOSED"
+        )
+        msgs = db.chatMessageDao().getMessagesForChat(chat.chatKey)
+        assertEquals(1, msgs.size)
+        assertEquals("READ", msgs.first().deliveryStatus)
+    }
+
+    @Test
+    fun `notification spam and synthetic duplicates are filtered and resolved to real chat`() = runBlocking {
+        val ingestor = DeckEventIngestor(db, settingsRepo)
+        val chat = DeckChatEntity(
+            chatKey = "com.whatsapp:923001112233@s.whatsapp.net",
+            packageName = "com.whatsapp",
+            chatJid = "923001112233@s.whatsapp.net",
+            displayName = "Ali Khan"
+        )
+        db.deckChatDao().upsert(chat)
+
+        val now = 1733875200000L
+        // 1. Real Xposed message arrives
+        ingestor.ingest(
+            BridgeEvent.IncomingMessage(
+                pkg = "com.whatsapp",
+                chatJid = chat.chatJid,
+                isGroup = false,
+                senderJid = chat.chatJid,
+                senderName = "Ali Khan",
+                messageId = "X_100",
+                text = "Bhai kahan ho",
+                timestamp = now
+            ),
+            source = "XPOSED"
+        )
+
+        // 2. Notification fallback for same message with synthetic JID resolves to real chat & is deduplicated
+        ingestor.ingest(
+            BridgeEvent.IncomingMessage(
+                pkg = "com.whatsapp",
+                chatJid = "alikhan@s.whatsapp.net",
+                isGroup = false,
+                senderJid = "alikhan@s.whatsapp.net",
+                senderName = "Ali Khan",
+                messageId = "notif_1_999",
+                text = "Bhai kahan ho",
+                timestamp = now + 1500L
+            ),
+            source = "NOTIFICATION"
+        )
+
+        // 3. Useless system summary notification & status@broadcast must not create seen_chats or messages
+        ingestor.ingest(
+            BridgeEvent.IncomingMessage(
+                pkg = "com.whatsapp",
+                chatJid = "whatsapp@s.whatsapp.net",
+                isGroup = false,
+                senderJid = "whatsapp@s.whatsapp.net",
+                senderName = "WhatsApp",
+                messageId = "notif_2_111",
+                text = "Checking for new messages",
+                timestamp = now + 2000L
+            ),
+            source = "NOTIFICATION"
+        )
+        ingestor.ingest(
+            BridgeEvent.IncomingMessage(
+                pkg = "com.whatsapp",
+                chatJid = "status@broadcast",
+                isGroup = false,
+                senderJid = "923001112233@s.whatsapp.net",
+                senderName = "Ali Khan",
+                messageId = "STATUS_1",
+                text = "Status update",
+                timestamp = now + 3000L
+            ),
+            source = "XPOSED"
+        )
+
+        assertEquals(1, db.chatMessageDao().getMessagesForChat(chat.chatKey).size)
+        val seenChats = db.seenChatDao().getByPackage("com.whatsapp")
+        assertEquals(1, seenChats.size)
+        assertEquals(chat.chatJid, seenChats.first().chatJid)
+    }
 }

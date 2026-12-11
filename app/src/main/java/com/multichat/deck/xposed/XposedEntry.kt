@@ -5,6 +5,7 @@ import android.content.Context
 import android.view.MenuItem
 import com.multichat.deck.bridge.BridgeEvent
 import com.multichat.deck.data.model.WhatsAppPackages
+import com.multichat.deck.data.model.isValidWhatsAppChatJid
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.IXposedHookZygoteInit
 import de.robv.android.xposed.XC_MethodHook
@@ -160,7 +161,7 @@ class XposedEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
             }
         }
 
-        // 2. Outgoing / status update hook
+        // 2. Outgoing / status update hook (single tick 4, double grey tick 5, double blue tick 8/13/17)
         result.outgoingStatus?.let { target ->
             runCatching {
                 val cls = XposedHelpers.findClass(target.className, classLoader)
@@ -173,8 +174,24 @@ class XposedEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
                                 val fmsg = param.args?.firstOrNull { arg ->
                                     arg != null && !arg.javaClass.name.startsWith("java.")
                                 } ?: return
-                                val event = extractMessageEvent(pkg, fmsg) ?: return
+                                val argStatus = param.args?.firstOrNull { arg ->
+                                    arg is Int && arg in setOf(0, 4, 5, 8, 13, 17)
+                                } as? Int
+                                val event = extractMessageEvent(pkg, fmsg, argStatus) ?: return
                                 eventQueue.enqueueEvent(event)
+                                if (event is BridgeEvent.OutgoingMessage &&
+                                    (event.status == "DELIVERED" || event.status == "READ")
+                                ) {
+                                    eventQueue.enqueueEvent(
+                                        BridgeEvent.MessageStatusUpdate(
+                                            pkg = pkg,
+                                            chatJid = event.chatJid,
+                                            messageId = event.messageId,
+                                            status = event.status,
+                                            timestamp = event.timestamp
+                                        )
+                                    )
+                                }
                             }
                         }
                     }
@@ -224,7 +241,7 @@ class XposedEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
         }
     }
 
-    private fun extractMessageEvent(pkg: String, fmsg: Any): BridgeEvent? {
+    private fun extractMessageEvent(pkg: String, fmsg: Any, overrideStatusInt: Int? = null): BridgeEvent? {
         return runCatching {
             val keyField = fmsg.javaClass.fields.firstOrNull { f ->
                 f.type.declaredFields.any { it.name.contains("id", ignoreCase = true) || it.type == String::class.java }
@@ -247,7 +264,7 @@ class XposedEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
                 .firstOrNull { it.type.name.contains("Jid", ignoreCase = true) }
                 ?.apply { isAccessible = true }
                 ?.get(keyObj)
-            val chatJid = remoteJidObj?.toString()?.takeIf { it.contains("@") } ?: return@runCatching null
+            val chatJid = remoteJidObj?.toString()?.takeIf { isValidWhatsAppChatJid(it) } ?: return@runCatching null
             val isGroup = chatJid.endsWith("@g.us")
 
             val timestamp = fmsg.javaClass.declaredFields
@@ -266,6 +283,13 @@ class XposedEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
                 ?: ""
 
             if (fromMe) {
+                val detectedInt = overrideStatusInt ?: detectFMessageStatusInt(fmsg)
+                val mappedStatus = when (detectedInt) {
+                    0 -> "SENDING"
+                    5 -> "DELIVERED"
+                    8, 13, 17 -> "READ"
+                    else -> "SENT"
+                }
                 BridgeEvent.OutgoingMessage(
                     pkg = pkg,
                     chatJid = chatJid,
@@ -275,7 +299,7 @@ class XposedEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
                     messageId = messageId,
                     text = text,
                     timestamp = timestamp,
-                    status = "SENT"
+                    status = mappedStatus
                 )
             } else {
                 BridgeEvent.IncomingMessage(
@@ -289,6 +313,29 @@ class XposedEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
                     timestamp = timestamp
                 )
             }
+        }.getOrNull()
+    }
+
+    private fun detectFMessageStatusInt(fmsg: Any): Int? {
+        return runCatching {
+            val statusCodes = setOf(4, 5, 8, 13, 17)
+            var cls: Class<*>? = fmsg.javaClass
+            while (cls != null && cls != Any::class.java) {
+                for (field in cls.declaredFields) {
+                    if (field.type == Int::class.javaPrimitiveType) {
+                        field.isAccessible = true
+                        val value = field.getInt(fmsg)
+                        if (field.name.contains("status", ignoreCase = true) && value in setOf(0, 4, 5, 8, 13, 17)) {
+                            return@runCatching value
+                        }
+                        if (value in statusCodes) {
+                            return@runCatching value
+                        }
+                    }
+                }
+                cls = cls.superclass
+            }
+            null
         }.getOrNull()
     }
 
