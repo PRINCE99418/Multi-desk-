@@ -1,0 +1,6 @@
+{
+  "name": "MultiChat Deck",
+  "description": "Unified multi-chat reply deck for WhatsApp and WhatsApp Business with swipe-to-quote, real-time LSPosed bridge, and local Room persistence.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

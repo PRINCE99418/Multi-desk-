@@ -1,0 +1,242 @@
+package com.multichat.deck.ui.viewmodel
+
+import android.app.Application
+import android.content.pm.PackageManager
+import android.provider.Settings
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.multichat.deck.MultiChatApp
+import com.multichat.deck.bridge.BridgeStatusStore
+import com.multichat.deck.bridge.PackageBridgeStatus
+import com.multichat.deck.data.db.BridgeLogEntity
+import com.multichat.deck.data.model.WhatsAppPackages
+import com.multichat.deck.data.repo.ContactsHelper
+import com.multichat.deck.root.RootShellHelper
+import com.multichat.deck.service.AccessibilityBridgeStatus
+import com.multichat.deck.service.NotificationReplyBridge
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+data class WizardItemStatus(
+    val id: String,
+    val title: String,
+    val description: String,
+    val passed: Boolean,
+    val errorText: String? = null
+)
+
+data class InstalledWaInfo(
+    val packageName: String,
+    val installed: Boolean,
+    val versionName: String,
+    val versionCode: Long
+)
+
+data class SetupDiagnosticsUiState(
+    val rootGranted: Boolean = false,
+    val restrictedSettingsAllowed: Boolean = false,
+    val notificationAccessEnabled: Boolean = false,
+    val accessibilityServiceEnabled: Boolean = false,
+    val moduleActive: Boolean = false,
+    val scopeDetected: Boolean = false,
+    val overlayGranted: Boolean = false,
+    val contactsGranted: Boolean = false,
+    val batteryOptimizationOff: Boolean = false,
+    val miuiAutostartOk: Boolean = false,
+    val recentsLockedHintSeen: Boolean = false,
+    val lastActionError: String? = null,
+    val waInfo: InstalledWaInfo = InstalledWaInfo(WhatsAppPackages.WHATSAPP, false, "Not installed", 0L),
+    val w4bInfo: InstalledWaInfo = InstalledWaInfo(WhatsAppPackages.WHATSAPP_BUSINESS, false, "Not installed", 0L),
+    val bridgeStatuses: Map<String, PackageBridgeStatus> = emptyMap(),
+    val bridgeLogs: List<BridgeLogEntity> = emptyList(),
+    val testSendOutput: String? = null,
+    val freeformProbeOutput: String? = null
+)
+
+class SetupDiagnosticsViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val app = application as MultiChatApp
+    private val repo = app.repository
+
+    private val _baseState = MutableStateFlow(SetupDiagnosticsUiState())
+    val uiState: StateFlow<SetupDiagnosticsUiState> = combine(
+        _baseState,
+        BridgeStatusStore.statuses,
+        repo.bridgeLogsFlow,
+        NotificationReplyBridge.listenerConnected,
+        AccessibilityBridgeStatus.connected
+    ) { base, statuses, logs, notifConnected, accConnected ->
+        val waActive = statuses[WhatsAppPackages.WHATSAPP]?.moduleActive == true
+        val w4bActive = statuses[WhatsAppPackages.WHATSAPP_BUSINESS]?.moduleActive == true
+        base.copy(
+            moduleActive = waActive || w4bActive,
+            scopeDetected = waActive || w4bActive,
+            notificationAccessEnabled = base.notificationAccessEnabled || notifConnected,
+            accessibilityServiceEnabled = base.accessibilityServiceEnabled || accConnected,
+            bridgeStatuses = statuses,
+            bridgeLogs = logs
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = SetupDiagnosticsUiState()
+    )
+
+    init {
+        refreshAllChecks()
+    }
+
+    fun refreshAllChecks() {
+        viewModelScope.launch {
+            val root = RootShellHelper.isRootGranted()
+            val restricted = if (root) RootShellHelper.isRestrictedSettingsAllowed() else false
+            val notif = isNotificationListenerEnabled()
+            val acc = AccessibilityBridgeStatus.connected.value || isAccessibilitySettingEnabled()
+            val overlay = Settings.canDrawOverlays(app)
+            val contacts = ContactsHelper.hasContactsPermission(app)
+            val batteryOff = RootShellHelper.isBatteryOptimizationDisabled(app)
+            val autostart = if (root) {
+                val r = RootShellHelper.checkMiuiAutostartStatus(app)
+                r.ok && r.stdout.contains("allow", ignoreCase = true)
+            } else {
+                false
+            }
+            val waInfo = queryPackageInfo(WhatsAppPackages.WHATSAPP)
+            val w4bInfo = queryPackageInfo(WhatsAppPackages.WHATSAPP_BUSINESS)
+
+            // Also actively ping Unix sockets to detect live hooks even after deck restart
+            if (waInfo.installed) {
+                val ping = repo.socketBridgeClient.pingPackage(WhatsAppPackages.WHATSAPP)
+                if (ping.ok) BridgeStatusStore.markHeartbeat(WhatsAppPackages.WHATSAPP)
+            }
+            if (w4bInfo.installed) {
+                val ping = repo.socketBridgeClient.pingPackage(WhatsAppPackages.WHATSAPP_BUSINESS)
+                if (ping.ok) BridgeStatusStore.markHeartbeat(WhatsAppPackages.WHATSAPP_BUSINESS)
+            }
+
+            _baseState.update {
+                it.copy(
+                    rootGranted = root,
+                    restrictedSettingsAllowed = restricted,
+                    notificationAccessEnabled = notif,
+                    accessibilityServiceEnabled = acc,
+                    overlayGranted = overlay,
+                    contactsGranted = contacts,
+                    batteryOptimizationOff = batteryOff,
+                    miuiAutostartOk = autostart,
+                    waInfo = waInfo,
+                    w4bInfo = w4bInfo
+                )
+            }
+        }
+    }
+
+    fun fixRootAccess() {
+        viewModelScope.launch {
+            val ok = RootShellHelper.isRootGranted()
+            _baseState.update {
+                it.copy(
+                    rootGranted = ok,
+                    lastActionError = if (ok) null else "Root denied. Grant superuser access to MultiChat Deck in Magisk."
+                )
+            }
+            refreshAllChecks()
+        }
+    }
+
+    fun fixRestrictedSettings() {
+        viewModelScope.launch {
+            val res = RootShellHelper.allowRestrictedSettings()
+            _baseState.update {
+                it.copy(
+                    lastActionError = if (res.ok) null else "appops failed: ${res.stderr.ifBlank { res.stdout }}"
+                )
+            }
+            refreshAllChecks()
+        }
+    }
+
+    fun fixBatteryOptimizationViaRoot() {
+        viewModelScope.launch {
+            val res = RootShellHelper.disableBatteryOptimizationViaRoot(app)
+            _baseState.update {
+                it.copy(
+                    lastActionError = if (res.ok) null else "Battery whitelist failed: ${res.stderr}"
+                )
+            }
+            refreshAllChecks()
+        }
+    }
+
+    fun fixMiuiAutostart() {
+        viewModelScope.launch {
+            val res = RootShellHelper.enableMiuiAutostartViaRoot(app)
+            if (!res.ok) {
+                RootShellHelper.openMiuiAutostartIntent(app)
+                _baseState.update {
+                    it.copy(lastActionError = "Opened MIUI Autostart settings (root op code fallback: ${res.stderr})")
+                }
+            } else {
+                _baseState.update { it.copy(lastActionError = null) }
+            }
+            refreshAllChecks()
+        }
+    }
+
+    fun markRecentsLockedConfirmed() {
+        _baseState.update { it.copy(recentsLockedHintSeen = true) }
+    }
+
+    fun runTestSend(pkg: String, ownPhone: String) {
+        viewModelScope.launch {
+            _baseState.update { it.copy(testSendOutput = "Sending test message...") }
+            val out = repo.sendTestMessageToOwnNumber(pkg, ownPhone)
+            _baseState.update { it.copy(testSendOutput = out) }
+        }
+    }
+
+    fun runFreeformCapabilityTest() {
+        viewModelScope.launch {
+            _baseState.update { it.copy(freeformProbeOutput = "Probing MIUI freeform windowing...") }
+            val report = RootShellHelper.testMiuiFreeformSupport()
+            _baseState.update { it.copy(freeformProbeOutput = report) }
+        }
+    }
+
+    fun clearLogs() {
+        viewModelScope.launch { repo.clearBridgeLogs() }
+    }
+
+    private fun isNotificationListenerEnabled(): Boolean {
+        val enabled = Settings.Secure.getString(
+            app.contentResolver,
+            "enabled_notification_listeners"
+        ) ?: return false
+        return enabled.contains(app.packageName)
+    }
+
+    private fun isAccessibilitySettingEnabled(): Boolean {
+        val enabled = Settings.Secure.getString(
+            app.contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+        ) ?: return false
+        return enabled.contains(app.packageName)
+    }
+
+    private fun queryPackageInfo(pkg: String): InstalledWaInfo {
+        return runCatching {
+            val info = app.packageManager.getPackageInfo(pkg, 0)
+            @Suppress("DEPRECATION")
+            val vc = if (android.os.Build.VERSION.SDK_INT >= 28) info.longVersionCode else info.versionCode.toLong()
+            InstalledWaInfo(pkg, true, info.versionName ?: "unknown", vc)
+        }.getOrElse {
+            InstalledWaInfo(pkg, false, "Not installed", 0L)
+        }
+    }
+}

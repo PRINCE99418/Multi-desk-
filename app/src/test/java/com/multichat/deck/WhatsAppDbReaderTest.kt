@@ -1,0 +1,98 @@
+package com.multichat.deck
+
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import androidx.test.core.app.ApplicationProvider
+import com.multichat.deck.root.DbReadResult
+import com.multichat.deck.root.WhatsAppDbReader
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.io.File
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class WhatsAppDbReaderTest {
+
+    @Test
+    fun `modern msgstore and wa_db schema detection reads chats and messages read-only`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val tempDir = File(context.cacheDir, "test_modern_wa_${System.nanoTime()}").apply { mkdirs() }
+        val waDbFile = File(tempDir, "wa.db")
+        val msgstoreFile = File(tempDir, "msgstore.db")
+
+        SQLiteDatabase.openOrCreateDatabase(waDbFile, null).use { db ->
+            db.execSQL("CREATE TABLE wa_contacts (jid TEXT PRIMARY KEY, display_name TEXT, wa_name TEXT)")
+            db.execSQL("INSERT INTO wa_contacts VALUES ('923001112233@s.whatsapp.net', 'Zainab Khan', 'Zainab')")
+        }
+
+        SQLiteDatabase.openOrCreateDatabase(msgstoreFile, null).use { db ->
+            db.execSQL("CREATE TABLE jid (_id INTEGER PRIMARY KEY, raw_string TEXT, user TEXT, server TEXT)")
+            db.execSQL("CREATE TABLE chat (_id INTEGER PRIMARY KEY, jid_row_id INTEGER, subject TEXT, sort_timestamp INTEGER, last_message_row_id INTEGER)")
+            db.execSQL("CREATE TABLE message (_id INTEGER PRIMARY KEY, key_id TEXT, chat_row_id INTEGER, sender_jid_row_id INTEGER, from_me INTEGER, timestamp INTEGER, text_data TEXT, message_type INTEGER, media_caption TEXT)")
+            db.execSQL("CREATE TABLE message_media (message_row_id INTEGER, file_size INTEGER)")
+
+            db.execSQL("INSERT INTO jid VALUES (1, '923001112233@s.whatsapp.net', '923001112233', 's.whatsapp.net')")
+            db.execSQL("INSERT INTO jid VALUES (2, '120363000999@g.us', '120363000999', 'g.us')")
+
+            db.execSQL("INSERT INTO chat VALUES (10, 1, NULL, 1733875200000, 102)")
+            db.execSQL("INSERT INTO chat VALUES (11, 2, 'Family Group', 1733875100000, 103)")
+
+            db.execSQL("INSERT INTO message VALUES (101, 'K1', 10, 1, 0, 1733875150000, 'جی بالکل', 0, NULL)")
+            db.execSQL("INSERT INTO message VALUES (102, 'K2', 10, NULL, 1, 1733875200000, 'Invoice attached', 9, 'invoice.pdf')")
+            db.execSQL("INSERT INTO message_media VALUES (102, 45120)")
+            db.execSQL("INSERT INTO message VALUES (103, 'K3', 11, 1, 0, 1733875100000, '', 15, NULL)")
+        }
+
+        val reader = WhatsAppDbReader(context)
+        val contacts = reader.readContactNamesMap(waDbFile)
+        assertEquals("Zainab Khan", contacts["923001112233@s.whatsapp.net"])
+
+        val chatsRes = reader.readChatsFromMsgstoreCopy(msgstoreFile, "com.whatsapp", contacts)
+        assertTrue(chatsRes is DbReadResult.Success)
+        val chats = (chatsRes as DbReadResult.Success).data
+        assertEquals(2, chats.size)
+        assertEquals("Zainab Khan", chats[0].displayName)
+        assertEquals("Family Group", chats[1].displayName)
+        assertTrue(chats[1].isGroup)
+
+        val msgsRes = reader.readMessagesFromMsgstoreCopy(msgstoreFile, "com.whatsapp", "923001112233@s.whatsapp.net", contacts)
+        assertTrue(msgsRes is DbReadResult.Success)
+        val msgs = (msgsRes as DbReadResult.Success).data
+        assertEquals(2, msgs.size)
+        assertEquals("جی بالکل", msgs[0].text)
+        assertEquals("DOCUMENT", msgs[1].messageType)
+        assertEquals(45120L, msgs[1].mediaSizeBytes)
+
+        tempDir.deleteRecursively()
+    }
+
+    @Test
+    fun `legacy chat_list and messages schema is detected at runtime`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val tempDir = File(context.cacheDir, "test_legacy_wa_${System.nanoTime()}").apply { mkdirs() }
+        val msgstoreFile = File(tempDir, "msgstore.db")
+
+        SQLiteDatabase.openOrCreateDatabase(msgstoreFile, null).use { db ->
+            db.execSQL("CREATE TABLE chat_list (_id INTEGER PRIMARY KEY, key_remote_jid TEXT, subject TEXT, sort_timestamp INTEGER)")
+            db.execSQL("CREATE TABLE messages (_id INTEGER PRIMARY KEY, key_id TEXT, key_remote_jid TEXT, remote_resource TEXT, key_from_me INTEGER, timestamp INTEGER, data TEXT, media_wa_type INTEGER, media_caption TEXT, media_size INTEGER)")
+
+            db.execSQL("INSERT INTO chat_list VALUES (1, '923009998877@s.whatsapp.net', NULL, 1733875000000)")
+            db.execSQL("INSERT INTO messages VALUES (1, 'LEG_1', '923009998877@s.whatsapp.net', NULL, 0, 1733875000000, 'Legacy hello', 0, NULL, NULL)")
+        }
+
+        val reader = WhatsAppDbReader(context)
+        val chatsRes = reader.readChatsFromMsgstoreCopy(msgstoreFile, "com.whatsapp.w4b", emptyMap())
+        assertTrue(chatsRes is DbReadResult.Success)
+        assertEquals(1, (chatsRes as DbReadResult.Success).data.size)
+
+        val msgsRes = reader.readMessagesFromMsgstoreCopy(msgstoreFile, "com.whatsapp.w4b", "923009998877@s.whatsapp.net", emptyMap())
+        assertTrue(msgsRes is DbReadResult.Success)
+        assertEquals("Legacy hello", (msgsRes as DbReadResult.Success).data.first().text)
+
+        tempDir.deleteRecursively()
+    }
+}

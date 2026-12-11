@@ -1,0 +1,481 @@
+package com.multichat.deck.root
+
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import com.multichat.deck.data.db.ChatMessageEntity
+import com.multichat.deck.data.db.SeenChatEntity
+import com.multichat.deck.data.model.MessageType
+import com.multichat.deck.data.model.buildChatKey
+import com.multichat.deck.data.model.buildMessageKey
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+
+sealed interface DbReadResult<out T> {
+    data class Success<T>(val data: T, val schemaInfo: String) : DbReadResult<T>
+    data class Error(val userMessage: String, val diagnosticDetail: String) : DbReadResult<Nothing>
+}
+
+class WhatsAppDbReader(private val context: Context) {
+
+    suspend fun readRecentChats(pkg: String, limit: Int = 150): DbReadResult<List<SeenChatEntity>> =
+        withContext(Dispatchers.IO) {
+            val copyResult = copyDatabasesReadOnly(pkg)
+            if (copyResult is DbReadResult.Error) return@withContext copyResult
+            val dir = (copyResult as DbReadResult.Success).data
+            val msgstore = File(dir, "msgstore.db")
+            val waDb = File(dir, "wa.db")
+
+            val contactNames = if (waDb.exists()) {
+                readContactNamesMap(waDb)
+            } else {
+                emptyMap()
+            }
+            readChatsFromMsgstoreCopy(msgstore, pkg, contactNames, limit)
+        }
+
+    suspend fun readChatHistory(
+        pkg: String,
+        chatJid: String,
+        limit: Int = 100
+    ): DbReadResult<List<ChatMessageEntity>> = withContext(Dispatchers.IO) {
+        val copyResult = copyDatabasesReadOnly(pkg)
+        if (copyResult is DbReadResult.Error) return@withContext copyResult
+        val dir = (copyResult as DbReadResult.Success).data
+        val msgstore = File(dir, "msgstore.db")
+        val waDb = File(dir, "wa.db")
+        val contactNames = if (waDb.exists()) readContactNamesMap(waDb) else emptyMap()
+        readMessagesFromMsgstoreCopy(msgstore, pkg, chatJid, contactNames, limit)
+    }
+
+    private suspend fun copyDatabasesReadOnly(pkg: String): DbReadResult<File> {
+        if (!RootShellHelper.isRootGranted()) {
+            return DbReadResult.Error(
+                userMessage = "Root access not granted. Showing chats seen by the bridge/notifications.",
+                diagnosticDetail = "Shell.getShell().isRoot == false"
+            )
+        }
+
+        val srcDir = "/data/data/$pkg/databases"
+        val check = RootShellHelper.runSu("ls \"$srcDir/msgstore.db\"")
+        if (!check.ok) {
+            return DbReadResult.Error(
+                userMessage = "WhatsApp database not found for $pkg. Showing chats seen by the module.",
+                diagnosticDetail = check.stderr.ifBlank { "msgstore.db missing in $srcDir" }
+            )
+        }
+
+        val destDir = File(context.cacheDir, "wa_ro/$pkg").apply {
+            if (!exists()) mkdirs()
+        }
+        val uid = android.os.Process.myUid()
+        val copyCmd = buildString {
+            for (name in listOf("msgstore.db", "msgstore.db-wal", "msgstore.db-shm", "wa.db", "wa.db-wal", "wa.db-shm")) {
+                append("if [ -f \"$srcDir/$name\" ]; then cp -f \"$srcDir/$name\" \"${destDir.absolutePath}/$name\" && chown $uid:$uid \"${destDir.absolutePath}/$name\" && chmod 600 \"${destDir.absolutePath}/$name\"; fi; ")
+            }
+        }
+        val res = RootShellHelper.runSu(copyCmd)
+        val copiedMsgstore = File(destDir, "msgstore.db")
+        if (!copiedMsgstore.exists()) {
+            return DbReadResult.Error(
+                userMessage = "Could not copy WhatsApp database to read-only cache.",
+                diagnosticDetail = res.stderr.ifBlank { "cp failed" }
+            )
+        }
+        return DbReadResult.Success(destDir, "Copied read-only snapshot")
+    }
+
+    fun readContactNamesMap(waDbFile: File): Map<String, String> {
+        val map = mutableMapOf<String, String>()
+        runCatching {
+            SQLiteDatabase.openDatabase(
+                waDbFile.absolutePath,
+                null,
+                SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS
+            ).use { db ->
+                val tables = getTables(db)
+                if ("wa_contacts" in tables) {
+                    val cols = getColumns(db, "wa_contacts")
+                    val nameCol = when {
+                        "display_name" in cols -> "display_name"
+                        "wa_name" in cols -> "wa_name"
+                        else -> null
+                    }
+                    if ("jid" in cols && nameCol != null) {
+                        db.rawQuery(
+                            "SELECT jid, COALESCE(NULLIF($nameCol, ''), wa_name, jid) FROM wa_contacts WHERE jid IS NOT NULL",
+                            null
+                        ).use { c ->
+                            while (c.moveToNext()) {
+                                val jid = c.getString(0) ?: continue
+                                val name = c.getString(1)?.takeIf { it.isNotBlank() } ?: continue
+                                map[jid] = name
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return map
+    }
+
+    fun readChatsFromMsgstoreCopy(
+        msgstoreFile: File,
+        pkg: String,
+        contactNames: Map<String, String>,
+        limit: Int = 150
+    ): DbReadResult<List<SeenChatEntity>> {
+        return runCatching {
+            SQLiteDatabase.openDatabase(
+                msgstoreFile.absolutePath,
+                null,
+                SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS
+            ).use { db ->
+                val tables = getTables(db)
+                when {
+                    "chat" in tables && "jid" in tables -> readModernChats(db, pkg, tables, contactNames, limit)
+                    "chat_list" in tables -> readLegacyChats(db, pkg, tables, contactNames, limit)
+                    else -> DbReadResult.Error(
+                        userMessage = "Unrecognized WhatsApp msgstore schema.",
+                        diagnosticDetail = "Tables found: ${tables.sorted().joinToString()}"
+                    )
+                }
+            }
+        }.getOrElse { err ->
+            DbReadResult.Error(
+                userMessage = "Failed opening msgstore copy read-only: ${err.message}",
+                diagnosticDetail = err.stackTraceToString().take(400)
+            )
+        }
+    }
+
+    private fun readModernChats(
+        db: SQLiteDatabase,
+        pkg: String,
+        tables: Set<String>,
+        contactNames: Map<String, String>,
+        limit: Int
+    ): DbReadResult<List<SeenChatEntity>> {
+        val chatCols = getColumns(db, "chat")
+        val jidCols = getColumns(db, "jid")
+        val msgTable = if ("message" in tables) "message" else if ("messages" in tables) "messages" else null
+        val msgCols = if (msgTable != null) getColumns(db, msgTable) else emptySet()
+
+        val jidExpr = if ("raw_string" in jidCols) "j.raw_string" else "j.user || '@' || j.server"
+        val sortCol = listOf("sort_timestamp", "last_message_timestamp", "created_timestamp")
+            .firstOrNull { it in chatCols } ?: "_id"
+        val subjectCol = if ("subject" in chatCols) "c.subject" else "NULL"
+        val lastMsgIdCol = if ("last_message_row_id" in chatCols) "c.last_message_row_id" else null
+
+        val textCol = listOf("text_data", "data").firstOrNull { it in msgCols }
+        val previewSelect = if (msgTable != null && lastMsgIdCol != null && textCol != null) {
+            "(SELECT m.$textCol FROM $msgTable m WHERE m._id = $lastMsgIdCol LIMIT 1)"
+        } else {
+            "''"
+        }
+
+        val sql = """
+            SELECT $jidExpr AS chat_jid,
+                   $subjectCol AS subject,
+                   c.$sortCol AS sort_ts,
+                   $previewSelect AS preview
+            FROM chat c
+            JOIN jid j ON c.jid_row_id = j._id
+            WHERE ($jidExpr LIKE '%@s.whatsapp.net' OR $jidExpr LIKE '%@g.us' OR $jidExpr LIKE '%@lid')
+            ORDER BY c.$sortCol DESC
+            LIMIT ?
+        """.trimIndent()
+
+        val items = mutableListOf<SeenChatEntity>()
+        db.rawQuery(sql, arrayOf(limit.toString())).use { c ->
+            while (c.moveToNext()) {
+                val jid = c.getString(0) ?: continue
+                val subject = c.getString(1)?.takeIf { it.isNotBlank() }
+                val ts = c.getLong(2)
+                val preview = c.getString(3).orEmpty()
+                val isGroup = jid.endsWith("@g.us")
+                val name = subject ?: contactNames[jid] ?: jid.substringBefore("@")
+                items.add(
+                    SeenChatEntity(
+                        chatKey = buildChatKey(pkg, jid),
+                        packageName = pkg,
+                        chatJid = jid,
+                        displayName = name,
+                        isGroup = isGroup,
+                        lastMessagePreview = preview,
+                        lastTimestamp = ts,
+                        source = "WHATSAPP_DB"
+                    )
+                )
+            }
+        }
+        return DbReadResult.Success(items, "modern(chat+jid+${msgTable ?: "none"})")
+    }
+
+    private fun readLegacyChats(
+        db: SQLiteDatabase,
+        pkg: String,
+        tables: Set<String>,
+        contactNames: Map<String, String>,
+        limit: Int
+    ): DbReadResult<List<SeenChatEntity>> {
+        val cols = getColumns(db, "chat_list")
+        if ("key_remote_jid" !in cols) {
+            return DbReadResult.Error(
+                userMessage = "Legacy chat_list missing key_remote_jid.",
+                diagnosticDetail = "chat_list cols=${cols.joinToString()}"
+            )
+        }
+        val sortCol = listOf("sort_timestamp", "creation", "_id").firstOrNull { it in cols } ?: "_id"
+        val subjectCol = if ("subject" in cols) "subject" else "NULL"
+
+        val items = mutableListOf<SeenChatEntity>()
+        db.rawQuery(
+            "SELECT key_remote_jid, $subjectCol, $sortCol FROM chat_list WHERE key_remote_jid IS NOT NULL ORDER BY $sortCol DESC LIMIT ?",
+            arrayOf(limit.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                val jid = c.getString(0) ?: continue
+                if (!jid.endsWith("@s.whatsapp.net") && !jid.endsWith("@g.us")) continue
+                val subject = c.getString(1)?.takeIf { it.isNotBlank() }
+                val ts = c.getLong(2)
+                items.add(
+                    SeenChatEntity(
+                        chatKey = buildChatKey(pkg, jid),
+                        packageName = pkg,
+                        chatJid = jid,
+                        displayName = subject ?: contactNames[jid] ?: jid.substringBefore("@"),
+                        isGroup = jid.endsWith("@g.us"),
+                        lastMessagePreview = "",
+                        lastTimestamp = ts,
+                        source = "WHATSAPP_DB"
+                    )
+                )
+            }
+        }
+        return DbReadResult.Success(items, "legacy(chat_list)")
+    }
+
+    fun readMessagesFromMsgstoreCopy(
+        msgstoreFile: File,
+        pkg: String,
+        chatJid: String,
+        contactNames: Map<String, String>,
+        limit: Int = 100
+    ): DbReadResult<List<ChatMessageEntity>> {
+        return runCatching {
+            SQLiteDatabase.openDatabase(
+                msgstoreFile.absolutePath,
+                null,
+                SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS
+            ).use { db ->
+                val tables = getTables(db)
+                when {
+                    "message" in tables && "chat" in tables && "jid" in tables ->
+                        readModernMessages(db, pkg, chatJid, tables, contactNames, limit)
+                    "messages" in tables ->
+                        readLegacyMessages(db, pkg, chatJid, contactNames, limit)
+                    else -> DbReadResult.Error(
+                        userMessage = "Message table not found in msgstore copy.",
+                        diagnosticDetail = "Tables: ${tables.sorted().joinToString()}"
+                    )
+                }
+            }
+        }.getOrElse { err ->
+            DbReadResult.Error(
+                userMessage = "Error reading chat history from msgstore copy: ${err.message}",
+                diagnosticDetail = err.stackTraceToString().take(400)
+            )
+        }
+    }
+
+    private fun readModernMessages(
+        db: SQLiteDatabase,
+        pkg: String,
+        chatJid: String,
+        tables: Set<String>,
+        contactNames: Map<String, String>,
+        limit: Int
+    ): DbReadResult<List<ChatMessageEntity>> {
+        val mCols = getColumns(db, "message")
+        val jCols = getColumns(db, "jid")
+        val jidExpr = if ("raw_string" in jCols) "j.raw_string" else "j.user || '@' || j.server"
+
+        val textCol = listOf("text_data", "data").firstOrNull { it in mCols } ?: "''"
+        val typeCol = if ("message_type" in mCols) "m.message_type" else "0"
+        val fromMeCol = if ("from_me" in mCols) "m.from_me" else "0"
+        val tsCol = if ("timestamp" in mCols) "m.timestamp" else "0"
+        val keyIdCol = if ("key_id" in mCols) "m.key_id" else "CAST(m._id AS TEXT)"
+        val senderJoin = if ("sender_jid_row_id" in mCols) {
+            "LEFT JOIN jid sj ON m.sender_jid_row_id = sj._id"
+        } else {
+            ""
+        }
+        val senderExpr = if ("sender_jid_row_id" in mCols) {
+            if ("raw_string" in jCols) "sj.raw_string" else "sj.user || '@' || sj.server"
+        } else {
+            "NULL"
+        }
+        val mediaJoin = if ("message_media" in tables) "LEFT JOIN message_media mm ON mm.message_row_id = m._id" else ""
+        val mediaCols = if ("message_media" in tables) getColumns(db, "message_media") else emptySet()
+        val sizeExpr = if ("file_size" in mediaCols) "mm.file_size" else "NULL"
+        val captionCol = if ("media_caption" in mCols) "m.media_caption" else "NULL"
+
+        val sql = """
+            SELECT $keyIdCol,
+                   $fromMeCol,
+                   $tsCol,
+                   m.$textCol,
+                   $typeCol,
+                   $senderExpr,
+                   $captionCol,
+                   $sizeExpr
+            FROM message m
+            JOIN chat c ON m.chat_row_id = c._id
+            JOIN jid j ON c.jid_row_id = j._id
+            $senderJoin
+            $mediaJoin
+            WHERE $jidExpr = ?
+            ORDER BY $tsCol DESC
+            LIMIT ?
+        """.trimIndent()
+
+        val list = mutableListOf<ChatMessageEntity>()
+        val chatKey = buildChatKey(pkg, chatJid)
+        db.rawQuery(sql, arrayOf(chatJid, limit.toString())).use { c ->
+            while (c.moveToNext()) {
+                val msgId = c.getString(0) ?: continue
+                val fromMe = c.getInt(1) == 1
+                val ts = c.getLong(2)
+                val text = c.getString(3).orEmpty()
+                val waType = c.getInt(4)
+                val senderJid = c.getString(5)?.takeIf { it.isNotBlank() }
+                    ?: if (fromMe) "me" else chatJid
+                val caption = c.getString(6)?.takeIf { it.isNotBlank() }
+                val sizeBytes = if (!c.isNull(7)) c.getLong(7) else null
+                val mappedType = mapWaTypeCode(waType)
+                val isDeleted = waType == 15
+                list.add(
+                    ChatMessageEntity(
+                        messageKey = buildMessageKey(pkg, chatJid, msgId),
+                        chatKey = chatKey,
+                        packageName = pkg,
+                        chatJid = chatJid,
+                        messageId = msgId,
+                        senderJid = senderJid,
+                        senderName = if (fromMe) "You" else contactNames[senderJid] ?: senderJid.substringBefore("@"),
+                        text = if (isDeleted) "This message was deleted" else text,
+                        messageType = mappedType.name,
+                        caption = caption,
+                        mediaSizeBytes = sizeBytes,
+                        timestamp = ts,
+                        fromMe = fromMe,
+                        deliveryStatus = if (fromMe) "SENT" else "NONE",
+                        isDeleted = isDeleted
+                    )
+                )
+            }
+        }
+        return DbReadResult.Success(list.sortedBy { it.timestamp }, "modern(message)")
+    }
+
+    private fun readLegacyMessages(
+        db: SQLiteDatabase,
+        pkg: String,
+        chatJid: String,
+        contactNames: Map<String, String>,
+        limit: Int
+    ): DbReadResult<List<ChatMessageEntity>> {
+        val cols = getColumns(db, "messages")
+        if ("key_remote_jid" !in cols || "key_id" !in cols) {
+            return DbReadResult.Error(
+                userMessage = "Legacy messages table schema mismatch.",
+                diagnosticDetail = "cols=${cols.joinToString()}"
+            )
+        }
+        val textCol = if ("data" in cols) "data" else "''"
+        val typeCol = if ("media_wa_type" in cols) "media_wa_type" else "0"
+        val captionCol = if ("media_caption" in cols) "media_caption" else "NULL"
+        val sizeCol = if ("media_size" in cols) "media_size" else "NULL"
+        val resourceCol = if ("remote_resource" in cols) "remote_resource" else "NULL"
+
+        val sql = """
+            SELECT key_id, key_from_me, timestamp, $textCol, $typeCol, $resourceCol, $captionCol, $sizeCol
+            FROM messages
+            WHERE key_remote_jid = ?
+            ORDER BY timestamp DESC
+            LIMIT ?
+        """.trimIndent()
+
+        val list = mutableListOf<ChatMessageEntity>()
+        val chatKey = buildChatKey(pkg, chatJid)
+        db.rawQuery(sql, arrayOf(chatJid, limit.toString())).use { c ->
+            while (c.moveToNext()) {
+                val msgId = c.getString(0) ?: continue
+                val fromMe = c.getInt(1) == 1
+                val ts = c.getLong(2)
+                val text = c.getString(3).orEmpty()
+                val waType = c.getInt(4)
+                val senderJid = c.getString(5)?.takeIf { it.isNotBlank() }
+                    ?: if (fromMe) "me" else chatJid
+                val caption = c.getString(6)?.takeIf { it.isNotBlank() }
+                val sizeBytes = if (!c.isNull(7)) c.getLong(7) else null
+                val mappedType = mapWaTypeCode(waType)
+                val isDeleted = waType == 15
+                list.add(
+                    ChatMessageEntity(
+                        messageKey = buildMessageKey(pkg, chatJid, msgId),
+                        chatKey = chatKey,
+                        packageName = pkg,
+                        chatJid = chatJid,
+                        messageId = msgId,
+                        senderJid = senderJid,
+                        senderName = if (fromMe) "You" else contactNames[senderJid] ?: senderJid.substringBefore("@"),
+                        text = if (isDeleted) "This message was deleted" else text,
+                        messageType = mappedType.name,
+                        caption = caption,
+                        mediaSizeBytes = sizeBytes,
+                        timestamp = ts,
+                        fromMe = fromMe,
+                        deliveryStatus = if (fromMe) "SENT" else "NONE",
+                        isDeleted = isDeleted
+                    )
+                )
+            }
+        }
+        return DbReadResult.Success(list.sortedBy { it.timestamp }, "legacy(messages)")
+    }
+
+    private fun mapWaTypeCode(code: Int): MessageType = when (code) {
+        0 -> MessageType.TEXT
+        1 -> MessageType.IMAGE
+        2 -> MessageType.VOICE
+        3 -> MessageType.VIDEO
+        4 -> MessageType.CONTACT
+        5 -> MessageType.LOCATION
+        9 -> MessageType.DOCUMENT
+        20 -> MessageType.STICKER
+        10, 15 -> MessageType.SYSTEM
+        else -> MessageType.TEXT
+    }
+
+    private fun getTables(db: SQLiteDatabase): Set<String> {
+        val tables = mutableSetOf<String>()
+        db.rawQuery("SELECT name FROM sqlite_master WHERE type='table'", null).use { c ->
+            while (c.moveToNext()) {
+                c.getString(0)?.let { tables.add(it) }
+            }
+        }
+        return tables
+    }
+
+    private fun getColumns(db: SQLiteDatabase, table: String): Set<String> {
+        val cols = mutableSetOf<String>()
+        db.rawQuery("PRAGMA table_info($table)", null).use { c ->
+            while (c.moveToNext()) {
+                c.getString(1)?.let { cols.add(it) }
+            }
+        }
+        return cols
+    }
+}

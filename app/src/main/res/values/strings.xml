@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">MultiChat Deck</string>
+    <string name="xposed_description">Real-time multi-chat deck and swipe-to-quote bridge for WhatsApp and WhatsApp Business</string>
+    <string name="accessibility_service_description">Fallback listener and Quick Reply helper for MultiChat Deck when LSPosed bridge is unavailable.</string>
+    <string name="notification_channel_deck">Deck Messages</string>
+    <string name="notification_channel_service">Deck Overlay &amp; Bridge</string>
+</resources>
