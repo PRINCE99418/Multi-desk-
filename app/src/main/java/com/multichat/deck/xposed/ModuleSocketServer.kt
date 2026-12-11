@@ -2,8 +2,11 @@ package com.multichat.deck.xposed
 
 import android.content.Context
 import android.net.LocalServerSocket
+import android.os.Binder
 import android.os.Handler
 import android.os.Looper
+import android.os.Parcel
+import com.multichat.deck.bridge.BridgeBinderProtocol
 import com.multichat.deck.bridge.BridgeSockets
 import com.multichat.deck.bridge.SendCommand
 import com.multichat.deck.bridge.SendResponse
@@ -29,6 +32,20 @@ class ModuleSocketServer(
 
     @Volatile
     private var activeToken: String? = null
+
+    val commandBinder: Binder = object : Binder() {
+        override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+            if (code == BridgeBinderProtocol.TRANSACTION_EXECUTE) {
+                data.enforceInterface(BridgeBinderProtocol.DESCRIPTOR)
+                val line = data.readString()
+                val response = executeCommandJson(line)
+                reply?.writeNoException()
+                reply?.writeString(response.toJson())
+                return true
+            }
+            return super.onTransact(code, data, reply, flags)
+        }
+    }
 
     fun start() {
         if (!started.compareAndSet(false, true)) return
@@ -72,6 +89,8 @@ class ModuleSocketServer(
         thread.isDaemon = true
         thread.start()
     }
+
+    internal fun executeCommandJson(line: String?): SendResponse = handleLine(line)
 
     private fun handleLine(line: String?): SendResponse {
         if (line.isNullOrBlank()) {

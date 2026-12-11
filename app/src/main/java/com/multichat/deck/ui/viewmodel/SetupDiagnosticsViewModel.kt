@@ -201,10 +201,9 @@ class SetupDiagnosticsViewModel(application: Application) : AndroidViewModel(app
 
             val detailedError = when {
                 pid == null -> "$label process is sleeping (could not auto-wake in background). Open $label once or keep Root DB sync active."
-                kernelSock -> "$label socket exists in kernel (PID $pid) but handshake failed: ${ping.error ?: "unknown"}"
-                mapped -> "$label has MultiChat Deck loaded via LSPosed (PID $pid, scope OK), waiting for bridge socket initialization."
+                kernelSock || mapped -> "$label has MultiChat Deck injected (PID $pid) but Binder bridge has not registered yet — force-stop $label once and reopen (or tap Ping again)."
                 lspdScope == false -> "$label is running (PID $pid) WITHOUT MultiChat Deck — enable MultiChat Deck + $pkg scope in LSPosed Manager & force-stop $label."
-                else -> "$label is running (PID $pid) without bridge socket — check LSPosed scope for $pkg, force-stop $label, and reopen it."
+                else -> "$label is running (PID $pid) without bridge active — check LSPosed scope for $pkg, force-stop $label, and reopen it."
             }
             BridgeStatusStore.markPingFailure(
                 pkg = pkg,

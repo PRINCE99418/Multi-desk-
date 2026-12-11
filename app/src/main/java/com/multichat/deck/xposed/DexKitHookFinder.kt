@@ -52,7 +52,7 @@ class DexKitHookFinder(
     private val moduleApkPath: String? = null
 ) {
     companion object {
-        const val CACHE_SCHEMA_VERSION = 1
+        const val CACHE_SCHEMA_VERSION = 2
         private const val PREFS_NAME = "multichat_deck_dexkit_cache"
 
         const val HOOK_INCOMING = "incoming_message"
@@ -156,7 +156,17 @@ class DexKitHookFinder(
         ).firstOrNull()?.toDiscovered()
             ?: bridge.findMethod(
                 FindMethod.create().matcher(
+                    MethodMatcher.create().usingStrings("msgstore/update")
+                )
+            ).firstOrNull { it.paramCount in 1..4 }?.toDiscovered()
+            ?: bridge.findMethod(
+                FindMethod.create().matcher(
                     MethodMatcher.create().usingStrings("ack", "receipt", "msg_status")
+                )
+            ).firstOrNull()?.toDiscovered()
+            ?: bridge.findMethod(
+                FindMethod.create().matcher(
+                    MethodMatcher.create().usingStrings("receipt_device_timestamp")
                 )
             ).firstOrNull()?.toDiscovered()
     }.getOrNull()
@@ -171,7 +181,7 @@ class DexKitHookFinder(
             val m = cls.findMethod(
                 FindMethod.create().matcher(
                     MethodMatcher.create()
-                        .paramCount(3..8)
+                        .paramCount(3..10)
                         .usingStrings("sendMessage")
                 )
             ).firstOrNull { method ->
@@ -179,7 +189,15 @@ class DexKitHookFinder(
             }
             if (m != null) return@runCatching m.toDiscovered()
         }
-        null
+        bridge.findMethod(
+            FindMethod.create().matcher(
+                MethodMatcher.create()
+                    .usingStrings("UserActions/sendTextMessage")
+                    .paramCount(3..12)
+            )
+        ).firstOrNull { m ->
+            m.paramTypeNames.any { it == "java.lang.String" }
+        }?.toDiscovered()
     }.getOrNull()
 
     private fun findSendPlainMethod(bridge: DexKitBridge): DiscoveredMethod? = runCatching {
@@ -187,9 +205,20 @@ class DexKitHookFinder(
             FindMethod.create().matcher(
                 MethodMatcher.create()
                     .usingStrings("sendTextMessage")
-                    .paramCount(2..6)
+                    .paramCount(2..12)
             )
-        ).firstOrNull()?.toDiscovered()
+        ).firstOrNull { m ->
+            m.paramTypeNames.any { it == "java.lang.String" }
+        }?.toDiscovered()
+            ?: bridge.findMethod(
+                FindMethod.create().matcher(
+                    MethodMatcher.create()
+                        .usingStrings("useractions/sendmessage")
+                        .paramCount(2..12)
+                )
+            ).firstOrNull { m ->
+                m.paramTypeNames.any { it == "java.lang.String" }
+            }?.toDiscovered()
     }.getOrNull()
 
     private fun findMarkReadMethod(bridge: DexKitBridge): DiscoveredMethod? = runCatching {

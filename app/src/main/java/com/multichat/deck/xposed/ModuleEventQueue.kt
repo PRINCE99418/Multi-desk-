@@ -3,6 +3,8 @@ package com.multichat.deck.xposed
 import android.content.Context
 import android.net.Uri
 import android.os.Bundle
+import android.os.IBinder
+import com.multichat.deck.bridge.BridgeBinderProtocol
 import com.multichat.deck.bridge.BridgeContentProvider
 import com.multichat.deck.bridge.BridgeEvent
 import de.robv.android.xposed.XposedBridge
@@ -31,6 +33,47 @@ class ModuleEventQueue(private val contextProvider: () -> Context?) {
     @Volatile
     var latestHookStatus: BridgeEvent.HookStatusReport? = null
         private set
+
+    @Volatile
+    private var commandBinder: IBinder? = null
+
+    fun attachCommandBinder(binder: IBinder) {
+        commandBinder = binder
+    }
+
+    fun registerBinder(pkg: String, statusReport: BridgeEvent.HookStatusReport? = latestHookStatus): Boolean {
+        val ctx = contextProvider() ?: return false
+        val binder = commandBinder ?: return false
+        if (statusReport != null) {
+            latestHookStatus = statusReport
+        }
+        return runCatching {
+            val extras = Bundle().apply {
+                putBinder(BridgeBinderProtocol.EXTRA_BINDER, binder)
+                putString(BridgeBinderProtocol.EXTRA_PKG, pkg)
+                statusReport?.let { putString(BridgeBinderProtocol.EXTRA_STATUS_JSON, it.toJson()) }
+            }
+            val result = ctx.contentResolver.call(
+                Uri.parse("content://${BridgeContentProvider.AUTHORITY}"),
+                BridgeBinderProtocol.METHOD_REGISTER_BINDER,
+                pkg,
+                extras
+            )
+            if (result != null && result.getBoolean("ok", false)) {
+                cachedBridgeToken = result.getString("token")
+                waMenuHookEnabled = result.getBoolean("waMenuHook", false)
+                true
+            } else {
+                false
+            }
+        }.getOrDefault(false)
+    }
+
+    fun registerBinderAsync(pkg: String, statusReport: BridgeEvent.HookStatusReport? = latestHookStatus) {
+        worker.execute {
+            runCatching { registerBinder(pkg, statusReport) }
+        }
+    }
 
     fun enqueueEvent(event: BridgeEvent) {
         enqueue(BridgeContentProvider.METHOD_EVENT, event.toJson())
@@ -90,7 +133,10 @@ class ModuleEventQueue(private val contextProvider: () -> Context?) {
                         continue
                     }
                     val ok = runCatching {
-                        val bundle = Bundle().apply { putString("payload", item.json) }
+                        val bundle = Bundle().apply {
+                            putString("payload", item.json)
+                            commandBinder?.let { putBinder(BridgeBinderProtocol.EXTRA_BINDER, it) }
+                        }
                         val res = ctx.contentResolver.call(
                             Uri.parse("content://${BridgeContentProvider.AUTHORITY}"),
                             item.method,

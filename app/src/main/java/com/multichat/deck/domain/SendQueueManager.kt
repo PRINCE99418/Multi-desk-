@@ -63,6 +63,8 @@ class DefaultSendTransport(
 
         // If WhatsApp was closed/asleep, silently wake it via root and retry bridge send
         val socketUnavailable = primary.error?.contains("Socket unavailable", ignoreCase = true) == true ||
+            primary.error?.contains("Bridge unavailable", ignoreCase = true) == true ||
+            primary.error?.contains("Binder bridge", ignoreCase = true) == true ||
             primary.error?.contains("initializing", ignoreCase = true) == true
         if (socketUnavailable && RootShellHelper.isRootGranted()) {
             val woke = RootShellHelper.wakeWhatsAppBackground(pkg)

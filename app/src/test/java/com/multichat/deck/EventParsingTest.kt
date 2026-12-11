@@ -155,4 +155,48 @@ class EventParsingTest {
         assertEquals(true, afterSleep.scopeDetected)
         assertEquals("found", afterSleep.hooks["incoming_message"])
     }
+
+    @Test
+    fun `binder bridge registry completes handshake and ping round-trip`() {
+        val pkg = "com.whatsapp"
+        val report = BridgeEvent.HookStatusReport(
+            pkg = pkg,
+            moduleActive = true,
+            versionName = "2.26.47.82",
+            versionCode = 264708214L,
+            dexkitCacheVersion = "schema2_vc264708214",
+            hooks = mapOf("incoming_message" to "found"),
+            timestamp = 1796977615610L
+        )
+        val queue = com.multichat.deck.xposed.ModuleEventQueue { null }
+        val server = com.multichat.deck.xposed.ModuleSocketServer(
+            pkg = pkg,
+            contextProvider = { null },
+            classLoader = this.javaClass.classLoader!!,
+            hookResultProvider = { com.multichat.deck.xposed.HookSearchResult() },
+            statusReportProvider = { report },
+            eventQueue = queue
+        )
+        com.multichat.deck.bridge.BridgeBinderRegistry.register(pkg, server.commandBinder)
+
+        val hs = com.multichat.deck.bridge.BridgeBinderRegistry.transactCommand(
+            pkg,
+            SendCommand(action = "handshake", token = "secret_token_1234", requestId = "r1")
+        )
+        assertNotNull(hs)
+        assertTrue(hs!!.ok)
+        assertNotNull(hs.statusJson)
+
+        val ping = com.multichat.deck.bridge.BridgeBinderRegistry.transactCommand(
+            pkg,
+            SendCommand(action = "ping", token = "secret_token_1234", requestId = "r2")
+        )
+        assertNotNull(ping)
+        assertTrue(ping!!.ok)
+        val parsed = BridgeEvent.fromJson(ping.statusJson!!) as? BridgeEvent.HookStatusReport
+        assertNotNull(parsed)
+        assertEquals("2.26.47.82", parsed!!.versionName)
+
+        com.multichat.deck.bridge.BridgeBinderRegistry.clear(pkg)
+    }
 }

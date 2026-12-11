@@ -2,8 +2,13 @@ package com.multichat.deck.xposed
 
 import android.app.Application
 import android.app.Instrumentation
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.Build
 import android.view.MenuItem
+import com.multichat.deck.bridge.BridgeBinderProtocol
 import com.multichat.deck.bridge.BridgeEvent
 import com.multichat.deck.data.model.WhatsAppPackages
 import com.multichat.deck.data.model.isValidWhatsAppChatJid
@@ -13,7 +18,6 @@ import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
-import java.lang.ref.WeakReference
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -59,14 +63,35 @@ class XposedEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
                 statusReportProvider = { latestStatusReportRef.get() },
                 eventQueue = eventQueue
             )
-            // Start socket server right away so ping/handshake respond even before Application.onCreate finishes
+            eventQueue.attachCommandBinder(socketServer.commandBinder)
+            // Keep legacy socket server as secondary fallback for older SELinux policies
             socketServer.start()
+
+            fun registerRebindReceiver(ctx: Context) {
+                runCatching {
+                    val filter = IntentFilter(BridgeBinderProtocol.ACTION_BINDER_REQUEST)
+                    val receiver = object : BroadcastReceiver() {
+                        override fun onReceive(context: Context?, intent: Intent?) {
+                            eventQueue.registerBinderAsync(pkg, latestStatusReportRef.get())
+                        }
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        ctx.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+                    } else {
+                        @Suppress("UnspecifiedRegisterReceiverFlag")
+                        ctx.registerReceiver(receiver, filter)
+                    }
+                }.onFailure { err ->
+                    XposedBridge.log("MultiChatDeck rebind receiver registration failed ($pkg): ${err.message}")
+                }
+            }
 
             fun startHooksInit(app: Application) {
                 if (app.packageName != pkg) return
                 if (!initStarted.compareAndSet(false, true)) return
                 val ctx = app.applicationContext ?: app
                 appContextRef.set(ctx)
+                registerRebindReceiver(ctx)
 
                 Executors.newSingleThreadExecutor { r ->
                     Thread(r, "MultiChatDeck-Init-$pkg").apply { isDaemon = true }
@@ -74,7 +99,7 @@ class XposedEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
                     val pkgInfo = runCatching { ctx.packageManager.getPackageInfo(pkg, 0) }.getOrNull()
                     @Suppress("DEPRECATION")
                     val versionCode = if (pkgInfo != null) {
-                        if (android.os.Build.VERSION.SDK_INT >= 28) {
+                        if (Build.VERSION.SDK_INT >= 28) {
                             pkgInfo.longVersionCode
                         } else {
                             pkgInfo.versionCode.toLong()
@@ -95,8 +120,10 @@ class XposedEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
                     latestStatusReportRef.set(scanningReport)
 
                     runCatching {
-                        eventQueue.refreshHandshakeSettings()
-                        eventQueue.enqueueHookStatus(scanningReport)
+                        if (!eventQueue.registerBinder(pkg, scanningReport)) {
+                            eventQueue.refreshHandshakeSettings()
+                            eventQueue.enqueueHookStatus(scanningReport)
+                        }
 
                         val targetApkPath = lpparam.appInfo?.sourceDir
                             ?: ctx.applicationInfo.sourceDir
@@ -121,7 +148,9 @@ class XposedEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
                             hooks = result.hookStatuses
                         )
                         latestStatusReportRef.set(finalReport)
-                        eventQueue.enqueueHookStatus(finalReport)
+                        if (!eventQueue.registerBinder(pkg, finalReport)) {
+                            eventQueue.enqueueHookStatus(finalReport)
+                        }
                     }.onFailure { err ->
                         XposedBridge.log("MultiChatDeck init failure in $pkg: ${err.message}")
                         val errReport = BridgeEvent.HookStatusReport(
@@ -133,7 +162,9 @@ class XposedEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
                             hooks = mapOf("init_error" to (err.message ?: "unknown"))
                         )
                         latestStatusReportRef.set(errReport)
-                        eventQueue.enqueueHookStatus(errReport)
+                        if (!eventQueue.registerBinder(pkg, errReport)) {
+                            eventQueue.enqueueHookStatus(errReport)
+                        }
                     }
                 }
             }

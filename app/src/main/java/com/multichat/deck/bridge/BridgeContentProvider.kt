@@ -43,6 +43,38 @@ class BridgeContentProvider : ContentProvider() {
                 }
             }
 
+            BridgeBinderProtocol.METHOD_REGISTER_BINDER -> {
+                val pkg = arg?.takeIf { it.isNotBlank() }
+                    ?: extras?.getString(BridgeBinderProtocol.EXTRA_PKG)
+                val binder = extras?.getBinder(BridgeBinderProtocol.EXTRA_BINDER)
+                val statusJson = extras?.getString(BridgeBinderProtocol.EXTRA_STATUS_JSON)
+
+                if (!pkg.isNullOrBlank() && binder != null) {
+                    BridgeBinderRegistry.register(pkg, binder)
+                }
+                if (!statusJson.isNullOrBlank()) {
+                    val parsedStatus = BridgeEvent.fromJson(statusJson)
+                    if (parsedStatus != null) {
+                        runBlocking(Dispatchers.IO) {
+                            ingestor.ingest(parsedStatus, source = "XPOSED")
+                        }
+                    }
+                } else if (!pkg.isNullOrBlank() && binder != null) {
+                    BridgeStatusStore.markHeartbeat(pkg)
+                }
+
+                runBlocking(Dispatchers.IO) {
+                    val token = settingsRepo.getOrCreateBridgeToken()
+                    val settings = settingsRepo.settingsFlow.first()
+                    Bundle().apply {
+                        putBoolean("ok", binder != null)
+                        putBoolean("pong", true)
+                        putString("token", token)
+                        putBoolean("waMenuHook", settings.whatsappContextMenuHookEnabled)
+                    }
+                }
+            }
+
             METHOD_EVENT, METHOD_HOOK_STATUS -> {
                 val payload = arg ?: extras?.getString("payload")
                 if (payload.isNullOrBlank()) {
@@ -56,6 +88,11 @@ class BridgeContentProvider : ContentProvider() {
                     return Bundle().apply {
                         putBoolean("ok", false)
                         putString("error", "Invalid event JSON")
+                    }
+                }
+                extras?.getBinder(BridgeBinderProtocol.EXTRA_BINDER)?.let { binder ->
+                    if (parsed.pkg.isNotBlank()) {
+                        BridgeBinderRegistry.register(parsed.pkg, binder)
                     }
                 }
                 runBlocking(Dispatchers.IO) {

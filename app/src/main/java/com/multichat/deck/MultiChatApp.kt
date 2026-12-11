@@ -34,7 +34,7 @@ class MultiChatApp : Application() {
         super.onCreate()
         database = AppDatabase.getInstance(this)
         settingsRepository = SettingsRepository(this)
-        val socketClient = SocketBridgeClient(settingsRepository)
+        val socketClient = SocketBridgeClient(this, settingsRepository)
         val dbReader = WhatsAppDbReader(this)
         val sendTransport = DefaultSendTransport(this, socketClient)
         val sendQueueManager = SendQueueManager(database, settingsRepository, sendTransport)

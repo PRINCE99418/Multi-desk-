@@ -1,9 +1,12 @@
 package com.multichat.deck.bridge
 
+import android.content.Context
+import android.content.Intent
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
 import com.multichat.deck.data.model.WhatsAppPackages
 import com.multichat.deck.data.prefs.SettingsRepository
+import com.multichat.deck.root.RootShellHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.BufferedReader
@@ -22,6 +25,7 @@ object BridgeSockets {
 }
 
 class SocketBridgeClient(
+    private val context: Context,
     private val settingsRepository: SettingsRepository
 ) {
     private val handshakenPackages = java.util.Collections.synchronizedSet(mutableSetOf<String>())
@@ -105,8 +109,29 @@ class SocketBridgeClient(
         response
     }
 
-    private fun ensureHandshake(pkg: String, token: String) {
-        if (handshakenPackages.contains(pkg)) return
+    suspend fun requestBinderRegistration(pkg: String, timeoutMs: Long = 1000L): Boolean = withContext(Dispatchers.IO) {
+        if (BridgeBinderRegistry.getAlive(pkg) != null) return@withContext true
+
+        // 1. Standard explicit-package broadcast (fast path, ~10ms)
+        runCatching {
+            val intent = Intent(BridgeBinderProtocol.ACTION_BINDER_REQUEST).setPackage(pkg)
+            context.sendBroadcast(intent)
+        }
+        if (BridgeBinderRegistry.awaitBinder(pkg, timeoutMs.coerceAtMost(500L)) != null) {
+            return@withContext true
+        }
+
+        // 2. Root am broadcast fallback (bypasses MIUI background broadcast throttling)
+        if (RootShellHelper.sendBinderRequestBroadcastViaRoot(pkg)) {
+            if (BridgeBinderRegistry.awaitBinder(pkg, timeoutMs) != null) {
+                return@withContext true
+            }
+        }
+        BridgeBinderRegistry.getAlive(pkg) != null
+    }
+
+    private suspend fun ensureHandshake(pkg: String, token: String) {
+        if (handshakenPackages.contains(pkg) && BridgeBinderRegistry.getAlive(pkg) != null) return
         val resp = sendRaw(
             pkg,
             command = SendCommand(
@@ -128,7 +153,15 @@ class SocketBridgeClient(
         return true
     }
 
-    private fun sendRaw(pkg: String, command: SendCommand): SendResponse {
+    private suspend fun sendRaw(pkg: String, command: SendCommand): SendResponse {
+        // Primary transport: SELinux-safe Android Binder IPC registered via BridgeContentProvider
+        BridgeBinderRegistry.transactCommand(pkg, command)?.let { return it }
+
+        if (requestBinderRegistration(pkg, timeoutMs = 900L)) {
+            BridgeBinderRegistry.transactCommand(pkg, command)?.let { return it }
+        }
+
+        // Secondary fallback: legacy abstract LocalSocket (for older Android/permissive SELinux)
         val socketName = BridgeSockets.socketNameFor(pkg)
         return runCatching {
             LocalSocket().use { socket ->
@@ -146,10 +179,13 @@ class SocketBridgeClient(
             }
         }.getOrElse { err ->
             handshakenPackages.remove(pkg)
-            SendResponse(
-                ok = false,
-                error = "Socket unavailable (${socketName}): ${err.message ?: "not listening"}"
-            )
+            val msg = err.message ?: "not listening"
+            val userMsg = if (msg.contains("Permission denied", ignoreCase = true)) {
+                "Binder bridge not registered yet (SELinux blocks direct socket). Force-stop and reopen ${WhatsAppPackages.label(pkg)} once after updating APK."
+            } else {
+                "Bridge unavailable (${socketName}): $msg"
+            }
+            SendResponse(ok = false, error = userMsg)
         }
     }
 }

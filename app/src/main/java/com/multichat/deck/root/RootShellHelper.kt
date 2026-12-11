@@ -134,6 +134,12 @@ object RootShellHelper {
         false
     }
 
+    suspend fun sendBinderRequestBroadcastViaRoot(pkg: String): Boolean {
+        if (!isRootGranted()) return false
+        val res = runSu("am broadcast --user 0 -a com.multichat.deck.ACTION_BINDER_REQUEST -p $pkg")
+        return res.ok
+    }
+
     suspend fun testMiuiFreeformSupport(): String = withContext(Dispatchers.IO) {
         val sb = StringBuilder()
         val rootOk = isRootGranted()
