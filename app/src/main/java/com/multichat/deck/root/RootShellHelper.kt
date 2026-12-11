@@ -63,6 +63,16 @@ object RootShellHelper {
         return runSu("appops set ${context.packageName} 10008 allow")
     }
 
+    suspend fun getProcessPid(pkg: String): String? {
+        val res = runSu("pidof $pkg")
+        return res.stdout.trim().takeIf { res.ok && it.isNotEmpty() }
+    }
+
+    suspend fun isBridgeSocketListeningInKernel(socketName: String): Boolean {
+        val res = runSu("grep -q '@$socketName' /proc/net/unix && echo 1 || true")
+        return res.ok && res.stdout.contains("1")
+    }
+
     suspend fun testMiuiFreeformSupport(): String = withContext(Dispatchers.IO) {
         val sb = StringBuilder()
         val rootOk = isRootGranted()

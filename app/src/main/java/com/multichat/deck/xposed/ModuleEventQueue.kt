@@ -28,12 +28,26 @@ class ModuleEventQueue(private val contextProvider: () -> Context?) {
     var waMenuHookEnabled: Boolean = false
         private set
 
+    @Volatile
+    var latestHookStatus: BridgeEvent.HookStatusReport? = null
+        private set
+
     fun enqueueEvent(event: BridgeEvent) {
         enqueue(BridgeContentProvider.METHOD_EVENT, event.toJson())
     }
 
     fun enqueueHookStatus(report: BridgeEvent.HookStatusReport) {
+        latestHookStatus = report
         enqueue(BridgeContentProvider.METHOD_HOOK_STATUS, report.toJson())
+    }
+
+    fun requeueLatestStatus() {
+        val report = latestHookStatus ?: return
+        val json = report.toJson()
+        val alreadyQueued = queue.any { it.method == BridgeContentProvider.METHOD_HOOK_STATUS && it.json == json }
+        if (!alreadyQueued) {
+            enqueue(BridgeContentProvider.METHOD_HOOK_STATUS, json)
+        }
     }
 
     fun refreshHandshakeSettings(): Boolean {

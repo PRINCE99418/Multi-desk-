@@ -24,18 +24,37 @@ object BridgeSockets {
 class SocketBridgeClient(
     private val settingsRepository: SettingsRepository
 ) {
-    private val handshakenPackages = mutableSetOf<String>()
+    private val handshakenPackages = java.util.Collections.synchronizedSet(mutableSetOf<String>())
 
     suspend fun pingPackage(pkg: String): SendResponse = withContext(Dispatchers.IO) {
         val token = settingsRepository.getOrCreateBridgeToken()
-        sendRaw(
-            pkg = pkg,
-            command = SendCommand(
-                action = "ping",
-                token = token,
-                requestId = UUID.randomUUID().toString()
-            )
+        ensureHandshake(pkg, token)
+
+        val cmd = SendCommand(
+            action = "ping",
+            token = token,
+            requestId = UUID.randomUUID().toString()
         )
+        val response = sendRaw(pkg, cmd)
+        if (!response.ok && response.error?.contains("auth", ignoreCase = true) == true) {
+            handshakenPackages.remove(pkg)
+            ensureHandshake(pkg, token)
+            return@withContext sendRaw(pkg, cmd)
+        }
+        response
+    }
+
+    suspend fun pingAndSyncStatus(pkg: String): SendResponse {
+        val res = pingPackage(pkg)
+        if (res.ok) {
+            val synced = syncStatusFromResponse(res)
+            if (!synced) {
+                BridgeStatusStore.markHeartbeat(pkg)
+            }
+        } else {
+            BridgeStatusStore.markPingFailure(pkg, res.error ?: "Ping failed")
+        }
+        return res
     }
 
     suspend fun sendTextWithQuote(
@@ -71,21 +90,25 @@ class SocketBridgeClient(
     suspend fun markChatRead(pkg: String, chatJid: String): SendResponse = withContext(Dispatchers.IO) {
         val token = settingsRepository.getOrCreateBridgeToken()
         ensureHandshake(pkg, token)
-        sendRaw(
-            pkg = pkg,
-            command = SendCommand(
-                action = "mark_read",
-                token = token,
-                requestId = UUID.randomUUID().toString(),
-                chatJid = chatJid
-            )
+        val cmd = SendCommand(
+            action = "mark_read",
+            token = token,
+            requestId = UUID.randomUUID().toString(),
+            chatJid = chatJid
         )
+        val response = sendRaw(pkg, cmd)
+        if (!response.ok && response.error?.contains("auth", ignoreCase = true) == true) {
+            handshakenPackages.remove(pkg)
+            ensureHandshake(pkg, token)
+            return@withContext sendRaw(pkg, cmd)
+        }
+        response
     }
 
     private fun ensureHandshake(pkg: String, token: String) {
         if (handshakenPackages.contains(pkg)) return
         val resp = sendRaw(
-            pkg = pkg,
+            pkg,
             command = SendCommand(
                 action = "handshake",
                 token = token,
@@ -94,7 +117,15 @@ class SocketBridgeClient(
         )
         if (resp.ok) {
             handshakenPackages.add(pkg)
+            syncStatusFromResponse(resp)
         }
+    }
+
+    private fun syncStatusFromResponse(resp: SendResponse): Boolean {
+        val json = resp.statusJson ?: return false
+        val report = BridgeEvent.fromJson(json) as? BridgeEvent.HookStatusReport ?: return false
+        BridgeStatusStore.updateFromReport(report)
+        return true
     }
 
     private fun sendRaw(pkg: String, command: SendCommand): SendResponse {

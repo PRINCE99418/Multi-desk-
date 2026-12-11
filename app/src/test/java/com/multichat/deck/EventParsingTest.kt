@@ -104,10 +104,30 @@ class EventParsingTest {
         assertEquals("send", parsedCmd!!.action)
         assertEquals("Q_1", parsedCmd.quotedMessageId)
 
-        val resp = SendResponse(ok = true, sentWithoutQuote = true, messageId = "M_9")
+        val report = BridgeEvent.HookStatusReport(
+            pkg = "com.whatsapp",
+            moduleActive = true,
+            versionName = "2.24.24.78",
+            versionCode = 24247800L,
+            dexkitCacheVersion = "schema1_vc24247800",
+            hooks = mapOf("incoming_message" to "found"),
+            timestamp = 1733875300000L
+        )
+        val resp = SendResponse(
+            ok = true,
+            sentWithoutQuote = true,
+            messageId = "M_9",
+            statusJson = report.toJson()
+        )
         val parsedResp = SendResponse.fromJson(resp.toJson())
         assertTrue(parsedResp.ok)
         assertTrue(parsedResp.sentWithoutQuote)
         assertEquals("M_9", parsedResp.messageId)
+        assertNotNull(parsedResp.statusJson)
+        val parsedStatus = BridgeEvent.fromJson(parsedResp.statusJson!!) as? BridgeEvent.HookStatusReport
+        assertNotNull(parsedStatus)
+        assertEquals("com.whatsapp", parsedStatus!!.pkg)
+        assertTrue(parsedStatus.moduleActive)
+        assertEquals("found", parsedStatus.hooks["incoming_message"])
     }
 }

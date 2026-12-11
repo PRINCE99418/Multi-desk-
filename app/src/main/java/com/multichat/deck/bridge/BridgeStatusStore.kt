@@ -15,7 +15,8 @@ data class PackageBridgeStatus(
     val versionCode: Long = 0L,
     val dexkitCacheVersion: String = "none",
     val hooks: Map<String, String> = emptyMap(),
-    val lastHeartbeatMs: Long = 0L
+    val lastHeartbeatMs: Long = 0L,
+    val lastError: String? = null
 )
 
 object BridgeEventBus {
@@ -45,7 +46,8 @@ object BridgeStatusStore {
             versionCode = report.versionCode,
             dexkitCacheVersion = report.dexkitCacheVersion,
             hooks = report.hooks,
-            lastHeartbeatMs = report.timestamp
+            lastHeartbeatMs = report.timestamp,
+            lastError = null
         )
         _statuses.value = current
     }
@@ -53,7 +55,21 @@ object BridgeStatusStore {
     fun markHeartbeat(pkg: String) {
         val current = _statuses.value.toMutableMap()
         val prev = current[pkg] ?: PackageBridgeStatus(pkg)
-        current[pkg] = prev.copy(moduleActive = true, lastHeartbeatMs = System.currentTimeMillis())
+        current[pkg] = prev.copy(
+            moduleActive = true,
+            lastHeartbeatMs = System.currentTimeMillis(),
+            lastError = null
+        )
+        _statuses.value = current
+    }
+
+    fun markPingFailure(pkg: String, error: String) {
+        val current = _statuses.value.toMutableMap()
+        val prev = current[pkg] ?: PackageBridgeStatus(pkg)
+        current[pkg] = prev.copy(
+            moduleActive = false,
+            lastError = error
+        )
         _statuses.value = current
     }
 

@@ -90,7 +90,7 @@ fun DiagnosticsScreen(
                     }
                 },
                 actions = {
-                    IconButton(onClick = { viewModel.refreshAllChecks() }) {
+                    IconButton(onClick = { viewModel.pingAndVerifyModule() }) {
                         Icon(Icons.Default.Refresh, contentDescription = "Refresh")
                     }
                     IconButton(onClick = {
@@ -101,7 +101,7 @@ fun DiagnosticsScreen(
                             appendLine("WA: ${state.waInfo.versionName} (${state.waInfo.versionCode})")
                             appendLine("W4B: ${state.w4bInfo.versionName} (${state.w4bInfo.versionCode})")
                             state.bridgeStatuses.forEach { (pkg, st) ->
-                                appendLine("[$pkg] active=${st.moduleActive} cache=${st.dexkitCacheVersion}")
+                                appendLine("[$pkg] active=${st.moduleActive} cache=${st.dexkitCacheVersion} error=${st.lastError ?: "none"}")
                                 st.hooks.forEach { (k, v) -> appendLine("  hook $k = $v") }
                             }
                             appendLine("=== Last ${state.bridgeLogs.size} events ===")
@@ -173,9 +173,13 @@ fun DiagnosticsScreen(
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            text = "DexKit Cache: ${pkgStatus.dexkitCacheVersion}",
+                            text = if (pkgStatus.moduleActive) {
+                                "Bridge: CONNECTED · DexKit Cache: ${pkgStatus.dexkitCacheVersion}"
+                            } else {
+                                "Bridge: INACTIVE · ${pkgStatus.lastError ?: "Not pinged yet"}"
+                            },
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = if (pkgStatus.moduleActive) EmeraldPrimary else MaterialTheme.colorScheme.error
                         )
                         if (pkgStatus.hooks.isEmpty()) {
                             Text(

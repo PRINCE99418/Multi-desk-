@@ -457,13 +457,15 @@ data class SendResponse(
     val ok: Boolean,
     val error: String? = null,
     val sentWithoutQuote: Boolean = false,
-    val messageId: String? = null
+    val messageId: String? = null,
+    val statusJson: String? = null
 ) {
     fun toJson(): String = JSONObject().apply {
         put("ok", ok)
         if (error != null) put("error", error)
         put("sentWithoutQuote", sentWithoutQuote)
         if (messageId != null) put("messageId", messageId)
+        if (statusJson != null) put("statusJson", statusJson)
     }.toString()
 
     companion object {
@@ -473,7 +475,8 @@ data class SendResponse(
                 ok = obj.optBoolean("ok", false),
                 error = obj.optString("error").takeIf { obj.has("error") && it.isNotEmpty() },
                 sentWithoutQuote = obj.optBoolean("sentWithoutQuote", false),
-                messageId = obj.optString("messageId").takeIf { obj.has("messageId") && it.isNotEmpty() }
+                messageId = obj.optString("messageId").takeIf { obj.has("messageId") && it.isNotEmpty() },
+                statusJson = obj.optString("statusJson").takeIf { obj.has("statusJson") && it.isNotEmpty() }
             )
         }.getOrElse {
             SendResponse(ok = false, error = "Invalid JSON response: ${it.message}")

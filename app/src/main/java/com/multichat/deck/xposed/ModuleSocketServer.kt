@@ -21,6 +21,7 @@ class ModuleSocketServer(
     private val contextProvider: () -> Context?,
     private val classLoader: ClassLoader,
     private val hookResultProvider: () -> HookSearchResult,
+    private val statusReportProvider: () -> com.multichat.deck.bridge.BridgeEvent.HookStatusReport?,
     private val eventQueue: ModuleEventQueue
 ) {
     private val started = AtomicBoolean(false)
@@ -33,27 +34,35 @@ class ModuleSocketServer(
         if (!started.compareAndSet(false, true)) return
         val thread = Thread({
             val socketName = BridgeSockets.socketNameFor(pkg)
-            runCatching {
-                LocalServerSocket(socketName).use { server ->
-                    XposedBridge.log("MultiChatDeck socket listening on @$socketName")
-                    while (true) {
-                        val client = runCatching { server.accept() }.getOrNull() ?: continue
-                        runCatching {
-                            client.use { sock ->
-                                sock.soTimeout = 4000
-                                val reader = BufferedReader(InputStreamReader(sock.inputStream, Charsets.UTF_8))
-                                val writer = OutputStreamWriter(sock.outputStream, Charsets.UTF_8)
-                                val line = reader.readLine()
-                                val response = handleLine(line)
-                                writer.write(response.toJson())
-                                writer.write("\n")
-                                writer.flush()
+            var attempt = 0
+            while (attempt < 8) {
+                attempt++
+                val err = runCatching {
+                    LocalServerSocket(socketName).use { server ->
+                        XposedBridge.log("MultiChatDeck socket listening on @$socketName")
+                        while (true) {
+                            val client = runCatching { server.accept() }.getOrNull() ?: continue
+                            runCatching {
+                                client.use { sock ->
+                                    sock.soTimeout = 4000
+                                    val reader = BufferedReader(InputStreamReader(sock.inputStream, Charsets.UTF_8))
+                                    val writer = OutputStreamWriter(sock.outputStream, Charsets.UTF_8)
+                                    val line = reader.readLine()
+                                    val response = handleLine(line)
+                                    writer.write(response.toJson())
+                                    writer.write("\n")
+                                    writer.flush()
+                                }
                             }
                         }
                     }
+                }.exceptionOrNull()
+                if (err != null) {
+                    XposedBridge.log("MultiChatDeck socket bind attempt $attempt failed ($socketName): ${err.message}")
+                    runCatching { Thread.sleep(450L) }
+                } else {
+                    break
                 }
-            }.onFailure { err ->
-                XposedBridge.log("MultiChatDeck socket server failed ($socketName): ${err.message}")
             }
         }, "MultiChatDeck-Socket-$pkg")
         thread.isDaemon = true
@@ -78,7 +87,11 @@ class ModuleSocketServer(
                 return SendResponse(ok = false, error = "auth_invalid_token")
             }
             activeToken = cmd.token
-            return SendResponse(ok = true)
+            eventQueue.requeueLatestStatus()
+            return SendResponse(
+                ok = true,
+                statusJson = statusReportProvider()?.toJson()
+            )
         }
 
         if (!isTokenAuthorized(cmd.token)) {
@@ -86,7 +99,13 @@ class ModuleSocketServer(
         }
 
         return when (cmd.action) {
-            "ping" -> SendResponse(ok = true)
+            "ping", "status" -> {
+                eventQueue.requeueLatestStatus()
+                SendResponse(
+                    ok = true,
+                    statusJson = statusReportProvider()?.toJson()
+                )
+            }
             "send" -> dispatchSend(cmd)
             "mark_read" -> dispatchMarkRead(cmd.chatJid)
             else -> SendResponse(ok = false, error = "Unknown action: ${cmd.action}")

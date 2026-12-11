@@ -48,7 +48,8 @@ class DexKitHookFinder(
     private val context: Context,
     private val pkg: String,
     private val apkPath: String,
-    private val versionCode: Long
+    private val versionCode: Long,
+    private val moduleApkPath: String? = null
 ) {
     companion object {
         const val CACHE_SCHEMA_VERSION = 1
@@ -269,9 +270,15 @@ class DexKitHookFinder(
 
         // Fallback: extract libdexkit.so from our own module APK into WhatsApp's codeCacheDir
         return runCatching {
-            val modulePkg = "com.multichat.deck"
-            val modInfo = context.packageManager.getApplicationInfo(modulePkg, 0)
-            val modApk = File(modInfo.sourceDir)
+            val modApk = moduleApkPath
+                ?.takeIf { it.isNotBlank() }
+                ?.let { File(it) }
+                ?.takeIf { it.exists() }
+                ?: run {
+                    val modulePkg = "com.multichat.deck"
+                    val modInfo = context.packageManager.getApplicationInfo(modulePkg, 0)
+                    File(modInfo.sourceDir)
+                }
             if (!modApk.exists()) return@runCatching false
 
             val abi = android.os.Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a"

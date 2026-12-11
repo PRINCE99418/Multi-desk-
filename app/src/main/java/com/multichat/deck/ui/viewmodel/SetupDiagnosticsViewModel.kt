@@ -6,6 +6,7 @@ import android.provider.Settings
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.multichat.deck.MultiChatApp
+import com.multichat.deck.bridge.BridgeSockets
 import com.multichat.deck.bridge.BridgeStatusStore
 import com.multichat.deck.bridge.PackageBridgeStatus
 import com.multichat.deck.data.db.BridgeLogEntity
@@ -17,7 +18,6 @@ import com.multichat.deck.service.NotificationReplyBridge
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -92,7 +92,7 @@ class SetupDiagnosticsViewModel(application: Application) : AndroidViewModel(app
         refreshAllChecks()
     }
 
-    fun refreshAllChecks() {
+    fun refreshAllChecks(showPingDiagnosticBanner: Boolean = false) {
         viewModelScope.launch {
             val root = RootShellHelper.isRootGranted()
             val restricted = if (root) RootShellHelper.isRestrictedSettingsAllowed() else false
@@ -110,18 +110,27 @@ class SetupDiagnosticsViewModel(application: Application) : AndroidViewModel(app
             val waInfo = queryPackageInfo(WhatsAppPackages.WHATSAPP)
             val w4bInfo = queryPackageInfo(WhatsAppPackages.WHATSAPP_BUSINESS)
 
-            // Also actively ping Unix sockets to detect live hooks even after deck restart
+            val pingErrors = mutableListOf<String>()
             if (waInfo.installed) {
-                val ping = repo.socketBridgeClient.pingPackage(WhatsAppPackages.WHATSAPP)
-                if (ping.ok) BridgeStatusStore.markHeartbeat(WhatsAppPackages.WHATSAPP)
+                probeAndSyncPackage(WhatsAppPackages.WHATSAPP, root)?.let { pingErrors.add(it) }
             }
             if (w4bInfo.installed) {
-                val ping = repo.socketBridgeClient.pingPackage(WhatsAppPackages.WHATSAPP_BUSINESS)
-                if (ping.ok) BridgeStatusStore.markHeartbeat(WhatsAppPackages.WHATSAPP_BUSINESS)
+                probeAndSyncPackage(WhatsAppPackages.WHATSAPP_BUSINESS, root)?.let { pingErrors.add(it) }
             }
 
-            _baseState.update {
-                it.copy(
+            _baseState.update { prev ->
+                val bannerError = if (showPingDiagnosticBanner) {
+                    if (pingErrors.isEmpty() && (waInfo.installed || w4bInfo.installed)) {
+                        null
+                    } else if (!waInfo.installed && !w4bInfo.installed) {
+                        "Neither WhatsApp nor WhatsApp Business is installed."
+                    } else {
+                        pingErrors.joinToString("\n")
+                    }
+                } else {
+                    prev.lastActionError
+                }
+                prev.copy(
                     rootGranted = root,
                     restrictedSettingsAllowed = restricted,
                     notificationAccessEnabled = notif,
@@ -131,10 +140,42 @@ class SetupDiagnosticsViewModel(application: Application) : AndroidViewModel(app
                     batteryOptimizationOff = batteryOff,
                     miuiAutostartOk = autostart,
                     waInfo = waInfo,
-                    w4bInfo = w4bInfo
+                    w4bInfo = w4bInfo,
+                    lastActionError = bannerError
                 )
             }
         }
+    }
+
+    fun pingAndVerifyModule() {
+        refreshAllChecks(showPingDiagnosticBanner = true)
+    }
+
+    fun launchTargetApp(pkg: String) {
+        val intent = app.packageManager.getLaunchIntentForPackage(pkg)?.apply {
+            addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        } ?: return
+        runCatching { app.startActivity(intent) }
+    }
+
+    private suspend fun probeAndSyncPackage(pkg: String, rootGranted: Boolean): String? {
+        val label = WhatsAppPackages.label(pkg)
+        val ping = repo.socketBridgeClient.pingAndSyncStatus(pkg)
+        if (ping.ok) return null
+
+        val detailedError = if (rootGranted) {
+            val pid = RootShellHelper.getProcessPid(pkg)
+            val kernelSock = RootShellHelper.isBridgeSocketListeningInKernel(BridgeSockets.socketNameFor(pkg))
+            when {
+                pid == null -> "$label is not running yet. Open $label once, then tap Ping."
+                !kernelSock -> "$label is running (PID $pid) without bridge socket — enable MultiChat Deck + $pkg scope in LSPosed Manager, force-stop $label, and reopen it."
+                else -> "$label socket exists in kernel (PID $pid) but connection failed: ${ping.error ?: "unknown"}"
+            }
+        } else {
+            "$label: ${ping.error ?: "Not active (open $label after enabling LSPosed scope)"}"
+        }
+        BridgeStatusStore.markPingFailure(pkg, detailedError)
+        return detailedError
     }
 
     fun fixRootAccess() {
