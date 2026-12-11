@@ -46,6 +46,7 @@ class XposedEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
             val appContextRef = AtomicReference<Context?>(null)
             val hookSearchResultRef = AtomicReference(HookSearchResult())
             val liveInstances = ConcurrentHashMap<String, WeakReference<Any>>()
+            val capturedSendTemplates = ConcurrentHashMap<String, Array<Any?>>()
             val recentFMessages: MutableMap<String, WeakReference<Any>> = Collections.synchronizedMap(
                 object : LinkedHashMap<String, WeakReference<Any>>(64, 0.75f, true) {
                     override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, WeakReference<Any>>?): Boolean {
@@ -74,7 +75,8 @@ class XposedEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
                 statusReportProvider = { latestStatusReportRef.get() },
                 eventQueue = eventQueue,
                 liveInstances = liveInstances,
-                recentFMessages = recentFMessages
+                recentFMessages = recentFMessages,
+                capturedSendTemplates = capturedSendTemplates
             )
             eventQueue.attachCommandBinder(socketServer.commandBinder)
             // Keep legacy socket server as secondary fallback for older SELinux policies
@@ -150,7 +152,15 @@ class XposedEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
                         val result = finder.findOrLoadHooks()
                         hookSearchResultRef.set(result)
 
-                        installHooks(pkg, lpparam.classLoader, result, eventQueue, liveInstances, recentFMessages)
+                        installHooks(
+                            pkg = pkg,
+                            classLoader = lpparam.classLoader,
+                            result = result,
+                            eventQueue = eventQueue,
+                            liveInstances = liveInstances,
+                            recentFMessages = recentFMessages,
+                            capturedSendTemplates = capturedSendTemplates
+                        )
 
                         val finalReport = BridgeEvent.HookStatusReport(
                             pkg = pkg,
@@ -217,26 +227,56 @@ class XposedEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
         result: HookSearchResult,
         eventQueue: ModuleEventQueue,
         liveInstances: ConcurrentHashMap<String, WeakReference<Any>>,
-        recentFMessages: MutableMap<String, WeakReference<Any>>
+        recentFMessages: MutableMap<String, WeakReference<Any>>,
+        capturedSendTemplates: ConcurrentHashMap<String, Array<Any?>>
     ) {
-        // 0. Capture live DI instances for send & mark-read classes (WhatsApp uses Dagger/Hilt, not static singletons)
-        listOfNotNull(result.sendQuotedText, result.sendPlainText, result.markChatRead)
+        // 0. Capture live DI instances & real argument templates for send & mark-read classes
+        val allSendTargets = (listOfNotNull(result.sendQuotedText, result.sendPlainText) + result.sendFallbackCandidates)
             .distinctBy { it.className to it.methodName }
-            .forEach { target ->
-                runCatching {
-                    val cls = XposedHelpers.findClass(target.className, classLoader)
-                    val captureHook = object : XC_MethodHook() {
-                        override fun afterHookedMethod(param: MethodHookParam) {
-                            val obj = param.thisObject ?: return
+        allSendTargets.forEach { target ->
+            runCatching {
+                val cls = XposedHelpers.findClass(target.className, classLoader)
+                val ctorHook = object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val obj = param.thisObject ?: return
+                        liveInstances[cls.name] = WeakReference(obj)
+                    }
+                }
+                val methodHook = object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val obj = param.thisObject
+                        if (obj != null) {
                             liveInstances[cls.name] = WeakReference(obj)
                         }
+                        val args = param.args
+                        if (args != null && args.isNotEmpty()) {
+                            val key = "${target.className}#${target.methodName}#${args.size}"
+                            capturedSendTemplates[key] = args.copyOf()
+                        }
                     }
-                    runCatching { XposedBridge.hookAllConstructors(cls, captureHook) }
-                    runCatching { XposedBridge.hookAllMethods(cls, target.methodName, captureHook) }
-                }.onFailure {
-                    XposedBridge.log("MultiChatDeck instance capture hook skipped (${target.className}): ${it.message}")
                 }
+                runCatching { XposedBridge.hookAllConstructors(cls, ctorHook) }
+                runCatching { XposedBridge.hookAllMethods(cls, target.methodName, methodHook) }
+            }.onFailure {
+                XposedBridge.log("MultiChatDeck send capture hook skipped (${target.className}): ${it.message}")
             }
+        }
+
+        result.markChatRead?.let { target ->
+            runCatching {
+                val cls = XposedHelpers.findClass(target.className, classLoader)
+                val captureHook = object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val obj = param.thisObject ?: return
+                        liveInstances[cls.name] = WeakReference(obj)
+                    }
+                }
+                runCatching { XposedBridge.hookAllConstructors(cls, captureHook) }
+                runCatching { XposedBridge.hookAllMethods(cls, target.methodName, captureHook) }
+            }.onFailure {
+                XposedBridge.log("MultiChatDeck markRead capture hook skipped (${target.className}): ${it.message}")
+            }
+        }
 
         // 1. Incoming / inserted message hook
         result.incomingMessage?.let { target ->

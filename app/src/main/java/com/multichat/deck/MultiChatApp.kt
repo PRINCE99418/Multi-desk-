@@ -32,11 +32,17 @@ class MultiChatApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        runCatching {
+            com.topjohnwu.superuser.Shell.setDefaultBuilder(
+                com.topjohnwu.superuser.Shell.Builder.create()
+                    .setFlags(com.topjohnwu.superuser.Shell.FLAG_MOUNT_MASTER)
+            )
+        }
         database = AppDatabase.getInstance(this)
         settingsRepository = SettingsRepository(this)
         val socketClient = SocketBridgeClient(this, settingsRepository)
         val dbReader = WhatsAppDbReader(this)
-        val sendTransport = DefaultSendTransport(this, socketClient)
+        val sendTransport = DefaultSendTransport(this, socketClient, settingsRepository)
         val sendQueueManager = SendQueueManager(database, settingsRepository, sendTransport)
         val backupManager = DeckBackupManager(database)
 

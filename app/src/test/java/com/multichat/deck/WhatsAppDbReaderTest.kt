@@ -281,4 +281,49 @@ class WhatsAppDbReaderTest {
 
         tempDir.deleteRecursively()
     }
+
+    @Test
+    fun `in-process bridge db reader returns chats contacts and blue-tick history JSON`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val waDbFile = context.getDatabasePath("wa.db")
+        val msgstoreFile = context.getDatabasePath("msgstore.db")
+        waDbFile.parentFile?.mkdirs()
+        waDbFile.delete()
+        msgstoreFile.delete()
+
+        SQLiteDatabase.openOrCreateDatabase(waDbFile, null).use { db ->
+            db.execSQL("CREATE TABLE wa_contacts (jid TEXT PRIMARY KEY, display_name TEXT, wa_name TEXT, number TEXT, is_whatsapp_user INTEGER)")
+            db.execSQL("INSERT INTO wa_contacts VALUES ('923001234567@s.whatsapp.net', 'Tariq', 'Tariq', '+923001234567', 1)")
+        }
+
+        SQLiteDatabase.openOrCreateDatabase(msgstoreFile, null).use { db ->
+            db.execSQL("CREATE TABLE jid (_id INTEGER PRIMARY KEY, raw_string TEXT, user TEXT, server TEXT)")
+            db.execSQL("CREATE TABLE chat (_id INTEGER PRIMARY KEY, jid_row_id INTEGER, subject TEXT, sort_timestamp INTEGER, last_message_row_id INTEGER)")
+            db.execSQL("CREATE TABLE message (_id INTEGER PRIMARY KEY, key_id TEXT, chat_row_id INTEGER, sender_jid_row_id INTEGER, from_me INTEGER, timestamp INTEGER, text_data TEXT, message_type INTEGER, media_caption TEXT, status INTEGER)")
+            db.execSQL("CREATE TABLE receipt_user (_id INTEGER PRIMARY KEY, message_row_id INTEGER, receipt_timestamp INTEGER, read_timestamp INTEGER, played_timestamp INTEGER)")
+            db.execSQL("INSERT INTO jid VALUES (1, '923001234567@s.whatsapp.net', '923001234567', 's.whatsapp.net')")
+            db.execSQL("INSERT INTO chat VALUES (10, 1, NULL, 1733875500000, 101)")
+            db.execSQL("INSERT INTO message VALUES (101, 'BR_1', 10, NULL, 1, 1733875500000, 'Silent bridge msg', 0, NULL, 4)")
+            db.execSQL("INSERT INTO receipt_user VALUES (1, 101, 1733875505000, 1733875510000, 0)")
+        }
+
+        val chatsJson = com.multichat.deck.xposed.InProcessWhatsAppDbReader.readChatsJson(context, 50).getOrThrow()
+        assertTrue(chatsJson.contains("Tariq"))
+        assertTrue(chatsJson.contains("923001234567@s.whatsapp.net"))
+
+        val contactsJson = com.multichat.deck.xposed.InProcessWhatsAppDbReader.readContactsJson(context, 50).getOrThrow()
+        assertTrue(contactsJson.contains("Tariq"))
+        assertTrue(contactsJson.contains("+923001234567"))
+
+        val historyJson = com.multichat.deck.xposed.InProcessWhatsAppDbReader.readHistoryJson(
+            context,
+            "923001234567@s.whatsapp.net",
+            20
+        ).getOrThrow()
+        assertTrue(historyJson.contains("Silent bridge msg"))
+        assertTrue(historyJson.contains("\"status\":\"READ\""))
+
+        waDbFile.delete()
+        msgstoreFile.delete()
+    }
 }

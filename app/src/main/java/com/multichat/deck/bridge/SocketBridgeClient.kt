@@ -4,11 +4,17 @@ import android.content.Context
 import android.content.Intent
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
+import com.multichat.deck.data.db.ChatMessageEntity
+import com.multichat.deck.data.db.SeenChatEntity
 import com.multichat.deck.data.model.WhatsAppPackages
+import com.multichat.deck.data.model.buildChatKey
+import com.multichat.deck.data.model.buildMessageKey
 import com.multichat.deck.data.prefs.SettingsRepository
+import com.multichat.deck.data.repo.PhoneContactItem
 import com.multichat.deck.root.RootShellHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
@@ -107,6 +113,135 @@ class SocketBridgeClient(
             return@withContext sendRaw(pkg, cmd)
         }
         response
+    }
+
+    suspend fun fetchRecentChatsViaBridge(pkg: String, limit: Int = 120): List<SeenChatEntity>? =
+        withContext(Dispatchers.IO) {
+            val resp = executeAuthorizedCommand(
+                pkg = pkg,
+                action = "list_chats",
+                limit = limit
+            )
+            if (!resp.ok || resp.dataJson.isNullOrBlank()) return@withContext null
+            runCatching {
+                val arr = JSONArray(resp.dataJson)
+                val list = ArrayList<SeenChatEntity>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    val jid = o.optString("jid", "")
+                    if (jid.isBlank()) continue
+                    list.add(
+                        SeenChatEntity(
+                            chatKey = buildChatKey(pkg, jid),
+                            packageName = pkg,
+                            chatJid = jid,
+                            displayName = o.optString("name", jid.substringBefore("@")),
+                            isGroup = o.optBoolean("isGroup", jid.endsWith("@g.us")),
+                            lastMessagePreview = o.optString("preview", ""),
+                            lastTimestamp = o.optLong("ts", 0L),
+                            source = "WHATSAPP_DB"
+                        )
+                    )
+                }
+                list
+            }.getOrNull()
+        }
+
+    suspend fun fetchContactsViaBridge(pkg: String, limit: Int = 600): List<PhoneContactItem>? =
+        withContext(Dispatchers.IO) {
+            val resp = executeAuthorizedCommand(
+                pkg = pkg,
+                action = "list_contacts",
+                limit = limit
+            )
+            if (!resp.ok || resp.dataJson.isNullOrBlank()) return@withContext null
+            runCatching {
+                val arr = JSONArray(resp.dataJson)
+                val list = ArrayList<PhoneContactItem>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    val phone = o.optString("phone", "")
+                    if (phone.isBlank()) continue
+                    list.add(
+                        PhoneContactItem(
+                            id = o.optString("id", "bridge_$i"),
+                            displayName = o.optString("name", phone).ifBlank { phone },
+                            phoneNumber = phone
+                        )
+                    )
+                }
+                list
+            }.getOrNull()
+        }
+
+    suspend fun fetchChatHistoryViaBridge(
+        pkg: String,
+        chatJid: String,
+        limit: Int = 60
+    ): List<ChatMessageEntity>? = withContext(Dispatchers.IO) {
+        val resp = executeAuthorizedCommand(
+            pkg = pkg,
+            action = "get_history",
+            chatJid = chatJid,
+            limit = limit
+        )
+        if (!resp.ok || resp.dataJson.isNullOrBlank()) return@withContext null
+        runCatching {
+            val arr = JSONArray(resp.dataJson)
+            val chatKey = buildChatKey(pkg, chatJid)
+            val list = ArrayList<ChatMessageEntity>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val msgId = o.optString("id", "")
+                if (msgId.isBlank()) continue
+                val fromMe = o.optBoolean("fromMe", false)
+                list.add(
+                    ChatMessageEntity(
+                        messageKey = buildMessageKey(pkg, chatJid, msgId),
+                        chatKey = chatKey,
+                        packageName = pkg,
+                        chatJid = chatJid,
+                        messageId = msgId,
+                        senderJid = o.optString("senderJid", if (fromMe) "me" else chatJid),
+                        senderName = o.optString("senderName", if (fromMe) "You" else chatJid.substringBefore("@")),
+                        text = o.optString("text", ""),
+                        messageType = o.optString("type", "TEXT"),
+                        caption = o.optString("caption").takeIf { o.has("caption") && it.isNotEmpty() },
+                        mediaSizeBytes = if (o.has("size")) o.optLong("size") else null,
+                        timestamp = o.optLong("ts", 0L),
+                        fromMe = fromMe,
+                        deliveryStatus = o.optString("status", if (fromMe) "SENT" else "NONE"),
+                        isDeleted = o.optBoolean("deleted", false),
+                        whatsappMessageId = msgId
+                    )
+                )
+            }
+            list
+        }.getOrNull()
+    }
+
+    private suspend fun executeAuthorizedCommand(
+        pkg: String,
+        action: String,
+        chatJid: String = "",
+        limit: Int = 0
+    ): SendResponse {
+        val token = settingsRepository.getOrCreateBridgeToken()
+        ensureHandshake(pkg, token)
+        val cmd = SendCommand(
+            action = action,
+            token = token,
+            requestId = UUID.randomUUID().toString(),
+            chatJid = chatJid,
+            limit = limit
+        )
+        val response = sendRaw(pkg, cmd)
+        if (!response.ok && response.error?.contains("auth", ignoreCase = true) == true) {
+            handshakenPackages.remove(pkg)
+            ensureHandshake(pkg, token)
+            return sendRaw(pkg, cmd)
+        }
+        return response
     }
 
     suspend fun requestBinderRegistration(pkg: String, timeoutMs: Long = 1000L): Boolean = withContext(Dispatchers.IO) {

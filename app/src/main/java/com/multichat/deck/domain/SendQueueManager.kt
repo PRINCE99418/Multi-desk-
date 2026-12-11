@@ -41,7 +41,8 @@ fun interface SendTransport {
 
 class DefaultSendTransport(
     private val context: Context,
-    private val socketBridgeClient: SocketBridgeClient
+    private val socketBridgeClient: SocketBridgeClient,
+    private val settingsRepository: SettingsRepository
 ) : SendTransport {
     override suspend fun send(
         pkg: String,
@@ -112,23 +113,29 @@ class DefaultSendTransport(
             )
         }
 
-        // Fallback 3: Guaranteed Accessibility Auto-Send (immune to WhatsApp obfuscation)
-        val accResult = AccessibilityAutoSender.send(
-            context = context,
-            pkg = pkg,
-            chatJid = chatJid,
-            displayName = displayName,
-            text = text,
-            isGroup = chatJid.endsWith("@g.us")
-        )
-        if (accResult.ok) {
-            return accResult
+        // Fallback 3 (OPTIONAL, off by default): UI Accessibility auto-send (only if user opted in)
+        val allowUiFallback = runCatching {
+            settingsRepository.settingsFlow.first().accessibilityAutoSendFallbackEnabled
+        }.getOrDefault(false)
+        if (allowUiFallback) {
+            val accResult = AccessibilityAutoSender.send(
+                context = context,
+                pkg = pkg,
+                chatJid = chatJid,
+                displayName = displayName,
+                text = text,
+                isGroup = chatJid.endsWith("@g.us")
+            )
+            if (accResult.ok) {
+                return accResult
+            }
+            return SendResponse(
+                ok = false,
+                error = accResult.error ?: primary.error ?: "Send failed"
+            )
         }
 
-        return SendResponse(
-            ok = false,
-            error = accResult.error ?: primary.error ?: "Send failed"
-        )
+        return primary
     }
 }
 

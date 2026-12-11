@@ -221,7 +221,7 @@ fun DiagnosticsScreen(
                             )
                         } else {
                             pkgStatus.hooks.forEach { (hookName, status) ->
-                                val ok = status == "found"
+                                val ok = status.startsWith("found")
                                 Row(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     modifier = Modifier.fillMaxWidth()

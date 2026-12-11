@@ -63,7 +63,12 @@ class DeckRepository(
         db.chatMessageDao().observeRecentMessages(chatKey, limit)
 
     suspend fun loadPickerChatsForPackage(pkg: String): PickerSourceResult {
-        val dbRes = dbReader.readRecentChats(pkg, limit = 150)
+        val bridgeChats = socketBridgeClient.fetchRecentChatsViaBridge(pkg, limit = 150)
+        val dbRes = if (!bridgeChats.isNullOrEmpty()) {
+            DbReadResult.Success(bridgeChats, "bridge_in_process(${bridgeChats.size})")
+        } else {
+            dbReader.readRecentChats(pkg, limit = 150)
+        }
         val seen = db.seenChatDao().getByPackage(pkg)
 
         // Purge any stale useless / system / synthetic notification entries from seen_chats
@@ -129,6 +134,10 @@ class DeckRepository(
     }
 
     suspend fun loadWhatsAppContacts(pkg: String): List<PhoneContactItem> {
+        val bridgeContacts = socketBridgeClient.fetchContactsViaBridge(pkg, limit = 600)
+        if (!bridgeContacts.isNullOrEmpty()) {
+            return bridgeContacts
+        }
         val dbRes = dbReader.readWhatsAppContacts(pkg)
         if (dbRes is DbReadResult.Success && dbRes.data.isNotEmpty()) {
             return dbRes.data
@@ -184,8 +193,17 @@ class DeckRepository(
                 (digits.length >= 7 && s.chatJid.substringBefore("@").filter { it.isDigit() }.endsWith(digits.takeLast(10)))
         }
 
-        // 3. Query WhatsApp's own wa.db / msgstore.db snapshot to get canonical JID & group status
-        val dbMatch = dbReader.findChatByNameOrNumber(pkg, clean)
+        // 3. Query WhatsApp's live DB via Binder bridge (or root fallback) to get canonical JID & group status
+        val bridgeMatch = socketBridgeClient.fetchRecentChatsViaBridge(pkg, limit = 200)?.let { list ->
+            list.firstOrNull { it.displayName.trim().equals(clean, ignoreCase = true) }
+                ?: if (digits.length >= 7) {
+                    val tail = digits.takeLast(10)
+                    list.firstOrNull {
+                        it.chatJid.substringBefore("@").filter { ch -> ch.isDigit() }.endsWith(tail)
+                    }
+                } else null
+        }
+        val dbMatch = bridgeMatch ?: dbReader.findChatByNameOrNumber(pkg, clean)
 
         val candidate = dbMatch ?: seenMatch ?: run {
             val nonPhoneLetters = clean.count { it.isLetter() }
@@ -255,12 +273,22 @@ class DeckRepository(
             )
             if (inserted != -1L) {
                 added += 1
-                // Load recent history once from read-only copy of msgstore.db if available
-                val historyRes = dbReader.readChatHistory(
+                // Load recent history via Binder bridge first, falling back to read-only root snapshot
+                val historyLimitCapped = minOf(historyLimit, 80)
+                val bridgeHistory = socketBridgeClient.fetchChatHistoryViaBridge(
                     pkg = candidate.packageName,
                     chatJid = candidate.chatJid,
-                    limit = minOf(historyLimit, 100)
+                    limit = historyLimitCapped
                 )
+                val historyRes = if (!bridgeHistory.isNullOrEmpty()) {
+                    DbReadResult.Success(bridgeHistory, "bridge_history")
+                } else {
+                    dbReader.readChatHistory(
+                        pkg = candidate.packageName,
+                        chatJid = candidate.chatJid,
+                        limit = historyLimitCapped
+                    )
+                }
                 if (historyRes is DbReadResult.Success && historyRes.data.isNotEmpty()) {
                     db.chatMessageDao().insertAllIgnore(historyRes.data)
                     val latest = historyRes.data.last()
@@ -339,7 +367,12 @@ class DeckRepository(
             }
         if (recent.isEmpty()) return
 
-        val res = dbReader.readChatHistory(chat.packageName, chat.chatJid, limit = 35)
+        val bridgeHist = socketBridgeClient.fetchChatHistoryViaBridge(chat.packageName, chat.chatJid, limit = 35)
+        val res = if (!bridgeHist.isNullOrEmpty()) {
+            DbReadResult.Success(bridgeHist, "bridge_history")
+        } else {
+            dbReader.readChatHistory(chat.packageName, chat.chatJid, limit = 35)
+        }
         if (res !is DbReadResult.Success || res.data.isEmpty()) return
 
         val dbMsgs = res.data.filter { it.fromMe }
@@ -382,12 +415,21 @@ class DeckRepository(
         var syncedUpdates = 0
         val byPkg = allChats.groupBy { it.packageName }
         for ((pkg, chats) in byPkg) {
-            val snapRes = dbReader.prepareSnapshotDir(pkg)
-            if (snapRes !is DbReadResult.Success) continue
-            val dir = snapRes.data
+            var rootSnapDir: java.io.File? = null
+            var rootSnapTried = false
 
             for (chat in chats) {
-                val res = dbReader.readChatHistoryFromSnapshotDir(dir, pkg, chat.chatJid, limit = 30)
+                val bridgeHist = socketBridgeClient.fetchChatHistoryViaBridge(pkg, chat.chatJid, limit = 30)
+                val res = if (!bridgeHist.isNullOrEmpty()) {
+                    DbReadResult.Success(bridgeHist, "bridge_history")
+                } else {
+                    if (!rootSnapTried) {
+                        rootSnapTried = true
+                        rootSnapDir = (dbReader.prepareSnapshotDir(pkg) as? DbReadResult.Success)?.data
+                    }
+                    val dir = rootSnapDir ?: continue
+                    dbReader.readChatHistoryFromSnapshotDir(dir, pkg, chat.chatJid, limit = 30)
+                }
                 if (res !is DbReadResult.Success || res.data.isEmpty()) continue
 
                 val existingList = db.chatMessageDao().getMessagesForChat(chat.chatKey)
@@ -593,21 +635,10 @@ class DeckRepository(
             chatJid = jid,
             text = testText
         )
-        if (res.ok) {
-            return "Test send succeeded (${if (res.sentWithoutQuote) "plain" else "bridge"})"
-        }
-        val accRes = AccessibilityAutoSender.send(
-            context = context,
-            pkg = pkg,
-            chatJid = jid,
-            displayName = "+$clean",
-            text = testText,
-            isGroup = false
-        )
-        return if (accRes.ok) {
-            "Test send succeeded (auto-send engine)"
+        return if (res.ok) {
+            "Test send succeeded silently (${if (res.sentWithoutQuote) "plain" else "bridge"})"
         } else {
-            "Test send failed: ${accRes.error ?: res.error}"
+            "Silent bridge send failed: ${res.error}"
         }
     }
 }

@@ -423,7 +423,8 @@ data class SendCommand(
     val text: String = "",
     val quotedMessageId: String? = null,
     val quotedFromMe: Boolean = false,
-    val quotedParticipantJid: String? = null
+    val quotedParticipantJid: String? = null,
+    val limit: Int = 0
 ) {
     fun toJson(): String = JSONObject().apply {
         put("action", action)
@@ -434,6 +435,7 @@ data class SendCommand(
         if (quotedMessageId != null) put("quotedMessageId", quotedMessageId)
         put("quotedFromMe", quotedFromMe)
         if (quotedParticipantJid != null) put("quotedParticipantJid", quotedParticipantJid)
+        if (limit > 0) put("limit", limit)
     }.toString()
 
     companion object {
@@ -447,7 +449,8 @@ data class SendCommand(
                 text = obj.optString("text", ""),
                 quotedMessageId = obj.optString("quotedMessageId").takeIf { obj.has("quotedMessageId") && it.isNotEmpty() },
                 quotedFromMe = obj.optBoolean("quotedFromMe", false),
-                quotedParticipantJid = obj.optString("quotedParticipantJid").takeIf { obj.has("quotedParticipantJid") && it.isNotEmpty() }
+                quotedParticipantJid = obj.optString("quotedParticipantJid").takeIf { obj.has("quotedParticipantJid") && it.isNotEmpty() },
+                limit = obj.optInt("limit", 0)
             )
         }.getOrNull()
     }
@@ -458,7 +461,8 @@ data class SendResponse(
     val error: String? = null,
     val sentWithoutQuote: Boolean = false,
     val messageId: String? = null,
-    val statusJson: String? = null
+    val statusJson: String? = null,
+    val dataJson: String? = null
 ) {
     fun toJson(): String = JSONObject().apply {
         put("ok", ok)
@@ -466,6 +470,7 @@ data class SendResponse(
         put("sentWithoutQuote", sentWithoutQuote)
         if (messageId != null) put("messageId", messageId)
         if (statusJson != null) put("statusJson", statusJson)
+        if (dataJson != null) put("dataJson", dataJson)
     }.toString()
 
     companion object {
@@ -476,7 +481,8 @@ data class SendResponse(
                 error = obj.optString("error").takeIf { obj.has("error") && it.isNotEmpty() },
                 sentWithoutQuote = obj.optBoolean("sentWithoutQuote", false),
                 messageId = obj.optString("messageId").takeIf { obj.has("messageId") && it.isNotEmpty() },
-                statusJson = obj.optString("statusJson").takeIf { obj.has("statusJson") && it.isNotEmpty() }
+                statusJson = obj.optString("statusJson").takeIf { obj.has("statusJson") && it.isNotEmpty() },
+                dataJson = obj.optString("dataJson").takeIf { obj.has("dataJson") && it.isNotEmpty() }
             )
         }.getOrElse {
             SendResponse(ok = false, error = "Invalid JSON response: ${it.message}")

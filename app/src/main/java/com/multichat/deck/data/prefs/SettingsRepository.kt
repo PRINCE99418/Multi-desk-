@@ -36,6 +36,7 @@ data class DeckSettings(
     val floatingBubbleEnabled: Boolean = false,
     val inWhatsAppAddButtonEnabled: Boolean = true,
     val whatsappContextMenuHookEnabled: Boolean = true,
+    val accessibilityAutoSendFallbackEnabled: Boolean = false,
     val hiddenPickerKeys: Set<String> = emptySet()
 )
 
@@ -57,6 +58,7 @@ class SettingsRepository(private val context: Context) {
         val FLOATING_BUBBLE = booleanPreferencesKey("floating_bubble")
         val IN_WA_ADD_BUTTON = booleanPreferencesKey("in_wa_add_button")
         val WA_MENU_HOOK = booleanPreferencesKey("wa_menu_hook")
+        val ACC_AUTO_SEND_FALLBACK = booleanPreferencesKey("acc_auto_send_fallback")
         val BRIDGE_AUTH_TOKEN = stringPreferencesKey("bridge_auth_token")
         val HIDDEN_PICKER_KEYS = stringSetPreferencesKey("hidden_picker_keys")
     }
@@ -82,6 +84,7 @@ class SettingsRepository(private val context: Context) {
             floatingBubbleEnabled = prefs[Keys.FLOATING_BUBBLE] ?: false,
             inWhatsAppAddButtonEnabled = prefs[Keys.IN_WA_ADD_BUTTON] ?: true,
             whatsappContextMenuHookEnabled = prefs[Keys.WA_MENU_HOOK] ?: true,
+            accessibilityAutoSendFallbackEnabled = prefs[Keys.ACC_AUTO_SEND_FALLBACK] ?: false,
             hiddenPickerKeys = prefs[Keys.HIDDEN_PICKER_KEYS] ?: emptySet()
         )
     }
@@ -154,6 +157,10 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setWhatsappContextMenuHookEnabled(enabled: Boolean) {
         context.deckSettingsStore.edit { it[Keys.WA_MENU_HOOK] = enabled }
+    }
+
+    suspend fun setAccessibilityAutoSendFallbackEnabled(enabled: Boolean) {
+        context.deckSettingsStore.edit { it[Keys.ACC_AUTO_SEND_FALLBACK] = enabled }
     }
 
     suspend fun hidePickerChatKey(chatKey: String) {

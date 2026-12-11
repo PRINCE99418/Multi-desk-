@@ -89,6 +89,15 @@ class WhatsAppDbReader(private val context: Context) {
             lastCheckErr = check.stderr.ifBlank { "msgstore.db missing in $candidate" }
         }
         if (srcDir == null) {
+            val probe = RootShellHelper.runSu(
+                "for d in /data/user/*/$pkg/databases /data/data/$pkg/databases; do if [ -f \"\$d/msgstore.db\" ]; then echo \"\$d\"; break; fi; done"
+            )
+            val discovered = probe.stdout.lines().firstOrNull { it.trim().startsWith("/") }?.trim()
+            if (!discovered.isNullOrBlank()) {
+                srcDir = discovered
+            }
+        }
+        if (srcDir == null) {
             return DbReadResult.Error(
                 userMessage = "WhatsApp database not found for $pkg. Showing chats seen by the bridge.",
                 diagnosticDetail = lastCheckErr

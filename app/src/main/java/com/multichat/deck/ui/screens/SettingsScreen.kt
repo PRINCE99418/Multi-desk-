@@ -303,6 +303,12 @@ fun SettingsScreen(
                         checked = settings.whatsappContextMenuHookEnabled,
                         onCheckedChange = { scope.launch { settingsRepo.setWhatsappContextMenuHookEnabled(it) } }
                     )
+                    SettingsToggleRow(
+                        title = "UI auto-send fallback (opens WhatsApp)",
+                        subtitle = "Off by default: only enable if silent background bridge send is unavailable",
+                        checked = settings.accessibilityAutoSendFallbackEnabled,
+                        onCheckedChange = { scope.launch { settingsRepo.setAccessibilityAutoSendFallbackEnabled(it) } }
+                    )
                 }
             }
 
