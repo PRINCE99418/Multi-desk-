@@ -96,7 +96,7 @@ fun DiagnosticsScreen(
                     IconButton(onClick = {
                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                         val dump = buildString {
-                            appendLine("=== MultiChat Deck Diagnostics ===")
+                            appendLine("=== MultiChat Deck v${com.multichat.deck.BuildConfig.VERSION_NAME} (${com.multichat.deck.BuildConfig.VERSION_CODE}) Diagnostics ===")
                             appendLine("Module active: ${state.moduleActive}")
                             appendLine("WA: ${state.waInfo.versionName} (${state.waInfo.versionCode})")
                             appendLine("W4B: ${state.w4bInfo.versionName} (${state.w4bInfo.versionCode})")
@@ -137,7 +137,11 @@ fun DiagnosticsScreen(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier.padding(12.dp)
                     ) {
-                        Text("Module & Target Apps", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        Text(
+                            text = "Module & Target Apps · v${com.multichat.deck.BuildConfig.VERSION_NAME}",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
                         Text(
                             text = "Module Status: ${if (state.moduleActive) "ACTIVE" else "INACTIVE (enable in LSPosed & reopen WA)"}",
                             style = MaterialTheme.typography.bodySmall,

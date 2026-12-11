@@ -329,7 +329,7 @@ class ModuleSocketServer(
         val args = Array<Any?>(paramTypes.size) { index ->
             val p = paramTypes[index]
             when {
-                p == String::class.java -> {
+                p == String::class.java || p == CharSequence::class.java -> {
                     if (!usedStringForText) {
                         usedStringForText = true
                         text
@@ -345,7 +345,14 @@ class ModuleSocketServer(
                         arrayListOf<Any>()
                     }
                 }
-                p == java.util.Set::class.java -> emptySet<Any>()
+                p == java.util.Set::class.java -> {
+                    if (!usedListForJid && jidObj != null) {
+                        usedListForJid = true
+                        linkedSetOf(jidObj)
+                    } else {
+                        emptySet<Any>()
+                    }
+                }
                 p == java.util.Map::class.java -> emptyMap<Any, Any>()
                 p.name.contains("Jid", ignoreCase = true) -> {
                     if (jidObj != null && p.isInstance(jidObj)) jidObj else null
