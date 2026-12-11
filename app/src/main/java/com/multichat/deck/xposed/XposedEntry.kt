@@ -453,11 +453,29 @@ class XposedEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
     private fun extractSelectedChatJid(fragmentObj: Any?): String? {
         if (fragmentObj == null) return null
         return runCatching {
-            fragmentObj.javaClass.declaredFields
-                .firstOrNull { it.type.name.contains("Jid", ignoreCase = true) }
-                ?.apply { isAccessible = true }
-                ?.get(fragmentObj)
-                ?.toString()
+            var cls: Class<*>? = fragmentObj.javaClass
+            while (cls != null && cls != Any::class.java) {
+                for (field in cls.declaredFields) {
+                    if (field.type.name.contains("Jid", ignoreCase = true)) {
+                        field.isAccessible = true
+                        val value = field.get(fragmentObj)?.toString()
+                        if (!value.isNullOrBlank() && isValidWhatsAppChatJid(value)) {
+                            return@runCatching value
+                        }
+                    } else if (Collection::class.java.isAssignableFrom(field.type)) {
+                        field.isAccessible = true
+                        val col = field.get(fragmentObj) as? Collection<*> ?: continue
+                        val jid = col.firstOrNull {
+                            it != null && it.javaClass.name.contains("Jid", ignoreCase = true)
+                        }?.toString()
+                        if (!jid.isNullOrBlank() && isValidWhatsAppChatJid(jid)) {
+                            return@runCatching jid
+                        }
+                    }
+                }
+                cls = cls.superclass
+            }
+            null
         }.getOrNull()
     }
 }

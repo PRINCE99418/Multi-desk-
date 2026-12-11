@@ -255,4 +255,30 @@ class WhatsAppDbReaderTest {
 
         tempDir.deleteRecursively()
     }
+
+    @Test
+    fun `readContactsFromWaDbCopy loads WhatsApp contacts cleanly and filters non-user rows`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val tempDir = File(context.cacheDir, "test_wadb_contacts_${System.nanoTime()}").apply { mkdirs() }
+        val waDbFile = File(tempDir, "wa.db")
+
+        SQLiteDatabase.openOrCreateDatabase(waDbFile, null).use { db ->
+            db.execSQL("CREATE TABLE wa_contacts (jid TEXT PRIMARY KEY, display_name TEXT, wa_name TEXT, number TEXT, is_whatsapp_user INTEGER)")
+            db.execSQL("INSERT INTO wa_contacts VALUES ('923001112233@s.whatsapp.net', 'Ahmed Ali', 'Ahmed', '+92 300 1112233', 1)")
+            db.execSQL("INSERT INTO wa_contacts VALUES ('923004445566@s.whatsapp.net', NULL, 'Bilal Shop', '03004445566', 1)")
+            db.execSQL("INSERT INTO wa_contacts VALUES ('923009998877@s.whatsapp.net', 'Offline User', NULL, '03009998877', 0)")
+            db.execSQL("INSERT INTO wa_contacts VALUES ('0@s.whatsapp.net', 'WhatsApp', 'WhatsApp', NULL, 1)")
+            db.execSQL("INSERT INTO wa_contacts VALUES ('120363000999@g.us', 'Group Row', NULL, NULL, 1)")
+        }
+
+        val reader = WhatsAppDbReader(context)
+        val contacts = reader.readContactsFromWaDbCopy(waDbFile)
+        assertEquals(2, contacts.size)
+        assertEquals("Ahmed Ali", contacts[0].displayName)
+        assertEquals("+923001112233", contacts[0].phoneNumber)
+        assertEquals("Bilal Shop", contacts[1].displayName)
+        assertEquals("+923004445566", contacts[1].phoneNumber)
+
+        tempDir.deleteRecursively()
+    }
 }

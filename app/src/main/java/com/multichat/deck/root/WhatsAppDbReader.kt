@@ -10,6 +10,7 @@ import com.multichat.deck.data.model.buildMessageKey
 import com.multichat.deck.data.model.isUselessPickerEntry
 import com.multichat.deck.data.model.isValidWhatsAppChatJid
 import com.multichat.deck.data.model.sanitizePickerPreview
+import com.multichat.deck.data.repo.PhoneContactItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -98,18 +99,19 @@ class WhatsAppDbReader(private val context: Context) {
             if (!exists()) mkdirs()
         }
         val uid = android.os.Process.myUid()
+        // Use cat > dest instead of cp -f so the copied file inherits our app's SELinux context on MIUI/HyperOS
         val copyCmd = buildString {
             append("rm -f \"${destDir.absolutePath}/\"msgstore.db* \"${destDir.absolutePath}/\"wa.db*; ")
             for (name in listOf("msgstore.db", "msgstore.db-wal", "msgstore.db-shm", "wa.db", "wa.db-wal", "wa.db-shm")) {
-                append("if [ -f \"$srcDir/$name\" ]; then cp -f \"$srcDir/$name\" \"${destDir.absolutePath}/$name\" && ((chown $uid:$uid \"${destDir.absolutePath}/$name\" && chmod 600 \"${destDir.absolutePath}/$name\") || chmod 644 \"${destDir.absolutePath}/$name\"); fi; ")
+                append("if [ -f \"$srcDir/$name\" ]; then cat \"$srcDir/$name\" > \"${destDir.absolutePath}/$name\" && ((chown $uid:$uid \"${destDir.absolutePath}/$name\" && chmod 600 \"${destDir.absolutePath}/$name\") || chmod 644 \"${destDir.absolutePath}/$name\"); fi; ")
             }
         }
         val res = RootShellHelper.runSu(copyCmd)
         val copiedMsgstore = File(destDir, "msgstore.db")
-        if (!copiedMsgstore.exists()) {
+        if (!copiedMsgstore.exists() || copiedMsgstore.length() == 0L) {
             return DbReadResult.Error(
                 userMessage = "Could not copy WhatsApp database to read-only cache.",
-                diagnosticDetail = res.stderr.ifBlank { "cp failed" }
+                diagnosticDetail = res.stderr.ifBlank { "snapshot copy empty or failed" }
             )
         }
         return DbReadResult.Success(destDir, "Copied read-only snapshot")
@@ -177,6 +179,152 @@ class WhatsAppDbReader(private val context: Context) {
         }
         return map
     }
+
+    suspend fun readWhatsAppContacts(pkg: String): DbReadResult<List<PhoneContactItem>> =
+        withContext(Dispatchers.IO) {
+            val copyResult = copyDatabasesReadOnly(pkg)
+            if (copyResult is DbReadResult.Error) return@withContext copyResult
+            val dir = (copyResult as DbReadResult.Success).data
+            val waDb = File(dir, "wa.db")
+            val fromWaDb = if (waDb.exists() && waDb.length() > 0L) {
+                readContactsFromWaDbCopy(waDb)
+            } else {
+                emptyList()
+            }
+            if (fromWaDb.isNotEmpty()) {
+                return@withContext DbReadResult.Success(fromWaDb, "wa.db(${fromWaDb.size})")
+            }
+            // Fallback: extract 1-on-1 contacts from msgstore.db chats if wa.db is absent
+            val msgstore = File(dir, "msgstore.db")
+            val chatsRes = readChatsFromMsgstoreCopy(msgstore, pkg, emptyMap(), limit = 200)
+            if (chatsRes is DbReadResult.Success) {
+                val fromChats = chatsRes.data
+                    .filter { !it.isGroup && it.chatJid.endsWith("@s.whatsapp.net") }
+                    .mapNotNull { chat ->
+                        val digits = chat.chatJid.substringBefore("@").replace(Regex(":[0-9]+$"), "").filter { it.isDigit() }
+                        if (digits.length < 7) null
+                        else PhoneContactItem(
+                            id = "wa_chat_$digits",
+                            displayName = chat.displayName.ifBlank { "+$digits" },
+                            phoneNumber = "+$digits"
+                        )
+                    }
+                    .distinctBy { it.phoneNumber }
+                    .sortedBy { it.displayName.lowercase() }
+                DbReadResult.Success(fromChats, "msgstore_contacts(${fromChats.size})")
+            } else {
+                DbReadResult.Success(emptyList(), "empty")
+            }
+        }
+
+    fun readContactsFromWaDbCopy(waDbFile: File): List<PhoneContactItem> {
+        val result = mutableListOf<PhoneContactItem>()
+        val seenDigits = HashSet<String>()
+        runCatching {
+            openSnapshotDatabase(waDbFile).use { db ->
+                val tables = getTables(db)
+                if ("wa_contacts" !in tables) return@use
+                val cols = getColumns(db, "wa_contacts")
+                if ("jid" !in cols) return@use
+                val displayExpr = if ("display_name" in cols) "display_name" else "NULL"
+                val waNameExpr = if ("wa_name" in cols) "wa_name" else "NULL"
+                val numberExpr = if ("number" in cols) "number" else "NULL"
+                val isWaFilter = if ("is_whatsapp_user" in cols) "AND COALESCE(is_whatsapp_user, 1) = 1" else ""
+
+                val sql = """
+                    SELECT jid, $displayExpr, $waNameExpr, $numberExpr
+                    FROM wa_contacts
+                    WHERE jid LIKE '%@s.whatsapp.net'
+                      AND jid != '0@s.whatsapp.net'
+                      AND jid != 'server@s.whatsapp.net'
+                      $isWaFilter
+                    ORDER BY COALESCE(NULLIF($displayExpr, ''), NULLIF($waNameExpr, ''), jid) COLLATE NOCASE ASC
+                """.trimIndent()
+
+                db.rawQuery(sql, null).use { c ->
+                    while (c.moveToNext()) {
+                        val jid = c.getString(0) ?: continue
+                        val jidDigits = jid.substringBefore("@").replace(Regex(":[0-9]+$"), "").filter { it.isDigit() }
+                        val rawNum = c.getString(3)?.trim().orEmpty()
+                        val digits = if (jidDigits.length in 7..15) jidDigits else rawNum.filter { it.isDigit() }
+                        if (digits.length < 7) continue
+                        if (!seenDigits.add(digits)) continue
+
+                        val displayName = c.getString(1)?.trim()?.takeIf { it.isNotBlank() && it != jid }
+                        val waName = c.getString(2)?.trim()?.takeIf { it.isNotBlank() && it != jid }
+                        val bestName = displayName ?: waName ?: "+$digits"
+                        val formattedPhone = "+$digits"
+                        result.add(
+                            PhoneContactItem(
+                                id = "wadb_$digits",
+                                displayName = bestName,
+                                phoneNumber = formattedPhone
+                            )
+                        )
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    suspend fun findChatByNameOrNumber(pkg: String, chatTitle: String): SeenChatEntity? =
+        withContext(Dispatchers.IO) {
+            val cleanTitle = chatTitle.trim()
+            if (cleanTitle.isBlank()) return@withContext null
+            val lowerTitle = cleanTitle.lowercase()
+            val titleDigits = cleanTitle.filter { it.isDigit() }
+
+            // 1. Check recent chats from msgstore.db first (covers both 1-on-1 & groups)
+            val recentRes = readRecentChats(pkg, limit = 250)
+            if (recentRes is DbReadResult.Success) {
+                val exact = recentRes.data.firstOrNull { it.displayName.trim().equals(cleanTitle, ignoreCase = true) }
+                if (exact != null) return@withContext exact
+
+                if (titleDigits.length >= 7) {
+                    val tail = titleDigits.takeLast(10)
+                    val byDigits = recentRes.data.firstOrNull {
+                        it.chatJid.substringBefore("@").filter { ch -> ch.isDigit() }.endsWith(tail) ||
+                            it.displayName.filter { ch -> ch.isDigit() }.endsWith(tail)
+                    }
+                    if (byDigits != null) return@withContext byDigits
+                }
+
+                val fuzzy = recentRes.data.firstOrNull {
+                    val dn = it.displayName.trim().lowercase()
+                    dn.length >= 3 && (dn.contains(lowerTitle) || lowerTitle.contains(dn))
+                }
+                if (fuzzy != null) return@withContext fuzzy
+            }
+
+            // 2. Check wa.db contacts (covers contacts with no recent chat rows yet)
+            val contactsRes = readWhatsAppContacts(pkg)
+            if (contactsRes is DbReadResult.Success) {
+                val match = contactsRes.data.firstOrNull {
+                    it.displayName.trim().equals(cleanTitle, ignoreCase = true)
+                } ?: if (titleDigits.length >= 7) {
+                    val tail = titleDigits.takeLast(10)
+                    contactsRes.data.firstOrNull { it.phoneNumber.filter { ch -> ch.isDigit() }.endsWith(tail) }
+                } else {
+                    null
+                }
+                if (match != null) {
+                    val digits = match.phoneNumber.filter { it.isDigit() }
+                    val jid = "${digits}@s.whatsapp.net"
+                    return@withContext SeenChatEntity(
+                        chatKey = buildChatKey(pkg, jid),
+                        packageName = pkg,
+                        chatJid = jid,
+                        displayName = match.displayName,
+                        isGroup = false,
+                        lastMessagePreview = match.phoneNumber,
+                        lastTimestamp = System.currentTimeMillis(),
+                        source = "WHATSAPP_DB"
+                    )
+                }
+            }
+            null
+        }
 
     fun readChatsFromMsgstoreCopy(
         msgstoreFile: File,

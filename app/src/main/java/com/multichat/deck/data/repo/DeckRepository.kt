@@ -12,6 +12,7 @@ import com.multichat.deck.data.db.TaggedReplyEntity
 import com.multichat.deck.data.model.TagSendStatus
 import com.multichat.deck.data.model.buildChatKey
 import com.multichat.deck.data.model.isUselessPickerEntry
+import com.multichat.deck.data.model.normalizePhoneToJid
 import com.multichat.deck.data.model.sanitizePickerPreview
 import com.multichat.deck.data.prefs.SettingsRepository
 import com.multichat.deck.domain.BatchValidationResult
@@ -19,6 +20,8 @@ import com.multichat.deck.domain.DeckBackupManager
 import com.multichat.deck.domain.SendQueueManager
 import com.multichat.deck.root.DbReadResult
 import com.multichat.deck.root.WhatsAppDbReader
+import com.multichat.deck.service.AccessibilityAutoSender
+import com.multichat.deck.util.ParsedSharedContact
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
@@ -123,6 +126,107 @@ class DeckRepository(
     suspend fun removePickerChat(chatKey: String) {
         db.seenChatDao().deleteByKey(chatKey)
         settingsRepository.hidePickerChatKey(chatKey)
+    }
+
+    suspend fun loadWhatsAppContacts(pkg: String): List<PhoneContactItem> {
+        val dbRes = dbReader.readWhatsAppContacts(pkg)
+        if (dbRes is DbReadResult.Success && dbRes.data.isNotEmpty()) {
+            return dbRes.data
+        }
+        // Fallback: extract 1-on-1 phone contacts from locally cached seen_chats
+        val seen = db.seenChatDao().getByPackage(pkg)
+        return seen
+            .filter { !it.isGroup && it.chatJid.endsWith("@s.whatsapp.net") }
+            .mapNotNull { s ->
+                val digits = s.chatJid.substringBefore("@").replace(Regex(":[0-9]+$"), "").filter { it.isDigit() }
+                if (digits.length < 7) null
+                else PhoneContactItem(
+                    id = "seen_$digits",
+                    displayName = s.displayName.ifBlank { "+$digits" },
+                    phoneNumber = "+$digits"
+                )
+            }
+            .distinctBy { it.phoneNumber }
+            .sortedBy { it.displayName.lowercase() }
+    }
+
+    suspend fun isChatTitleInDeck(pkg: String, chatTitle: String): Boolean {
+        val clean = chatTitle.trim()
+        if (clean.isBlank()) return false
+        val digits = clean.filter { it.isDigit() }
+        val existing = db.deckChatDao().getAllDeckChats().filter { it.packageName == pkg }
+        return existing.any { chat ->
+            chat.displayName.trim().equals(clean, ignoreCase = true) ||
+                (digits.length >= 7 && chat.chatJid.substringBefore("@").filter { it.isDigit() }.endsWith(digits.takeLast(10)))
+        }
+    }
+
+    suspend fun addChatFromWhatsAppScreen(pkg: String, chatTitle: String): Pair<Boolean, String> {
+        val clean = chatTitle.trim()
+        if (clean.isBlank()) return false to ""
+        val digits = clean.filter { it.isDigit() }
+
+        // 1. Check if already in Deck
+        val existingDeck = db.deckChatDao().getAllDeckChats().firstOrNull { chat ->
+            chat.packageName == pkg && (
+                chat.displayName.trim().equals(clean, ignoreCase = true) ||
+                    (digits.length >= 7 && chat.chatJid.substringBefore("@").filter { it.isDigit() }.endsWith(digits.takeLast(10)))
+                )
+        }
+        if (existingDeck != null) {
+            return false to existingDeck.displayName
+        }
+
+        // 2. Check seen_chats for exact match with a real JID
+        val seenList = db.seenChatDao().getByPackage(pkg)
+        val seenMatch = seenList.firstOrNull { s ->
+            s.displayName.trim().equals(clean, ignoreCase = true) ||
+                (digits.length >= 7 && s.chatJid.substringBefore("@").filter { it.isDigit() }.endsWith(digits.takeLast(10)))
+        }
+
+        // 3. Query WhatsApp's own wa.db / msgstore.db snapshot to get canonical JID & group status
+        val dbMatch = dbReader.findChatByNameOrNumber(pkg, clean)
+
+        val candidate = dbMatch ?: seenMatch ?: run {
+            val nonPhoneLetters = clean.count { it.isLetter() }
+            val jid = if (nonPhoneLetters == 0 && digits.length in 7..15) {
+                if (clean.startsWith("+")) "${digits}@s.whatsapp.net"
+                else normalizePhoneToJid("92", digits)
+            } else {
+                val slug = clean.lowercase().replace(Regex("[^a-z0-9]"), "").take(24).ifBlank {
+                    "chat_${System.currentTimeMillis() % 100000}"
+                }
+                "wa_name_${slug}@s.whatsapp.net"
+            }
+            SeenChatEntity(
+                chatKey = buildChatKey(pkg, jid),
+                packageName = pkg,
+                chatJid = jid,
+                displayName = clean,
+                isGroup = false,
+                lastMessagePreview = "Added from WhatsApp",
+                lastTimestamp = System.currentTimeMillis(),
+                source = "WHATSAPP_SCREEN"
+            )
+        }
+
+        val addedCount = addChatsToDeck(listOf(candidate))
+        return (addedCount > 0) to candidate.displayName
+    }
+
+    suspend fun addSharedContact(pkg: String, parsed: ParsedSharedContact): Pair<Boolean, String> {
+        val candidate = SeenChatEntity(
+            chatKey = buildChatKey(pkg, parsed.chatJid),
+            packageName = pkg,
+            chatJid = parsed.chatJid,
+            displayName = parsed.displayName,
+            isGroup = false,
+            lastMessagePreview = "+${parsed.phoneDigits}",
+            lastTimestamp = System.currentTimeMillis(),
+            source = "SHARED"
+        )
+        val addedCount = addChatsToDeck(listOf(candidate))
+        return (addedCount > 0) to candidate.displayName
     }
 
     suspend fun addChatsToDeck(candidates: List<SeenChatEntity>): Int {
@@ -483,15 +587,27 @@ class DeckRepository(
         val clean = ownPhone.filter { it.isDigit() }
         if (clean.length < 7) return "Enter your phone number with country code (e.g. 923001234567)"
         val jid = "${clean}@s.whatsapp.net"
+        val testText = "MultiChat Deck test (${System.currentTimeMillis() % 10000})"
         val res = socketBridgeClient.sendTextWithQuote(
             pkg = pkg,
             chatJid = jid,
-            text = "MultiChat Deck bridge test (${System.currentTimeMillis() % 10000})"
+            text = testText
         )
-        return if (res.ok) {
-            "Test send succeeded (${if (res.sentWithoutQuote) "plain" else "bridge"})"
+        if (res.ok) {
+            return "Test send succeeded (${if (res.sentWithoutQuote) "plain" else "bridge"})"
+        }
+        val accRes = AccessibilityAutoSender.send(
+            context = context,
+            pkg = pkg,
+            chatJid = jid,
+            displayName = "+$clean",
+            text = testText,
+            isGroup = false
+        )
+        return if (accRes.ok) {
+            "Test send succeeded (auto-send engine)"
         } else {
-            "Test send failed: ${res.error}"
+            "Test send failed: ${accRes.error ?: res.error}"
         }
     }
 }

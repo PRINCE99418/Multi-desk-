@@ -47,6 +47,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -79,6 +80,11 @@ fun AddChatScreen(
 
     BackHandler { onBack() }
 
+    LaunchedEffect(Unit) {
+        viewModel.refreshWhatsAppLists()
+        viewModel.refreshContacts()
+    }
+
     val contactsPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -95,8 +101,13 @@ fun AddChatScreen(
                     }
                 },
                 actions = {
-                    IconButton(onClick = { viewModel.refreshWhatsAppLists() }) {
-                        Icon(Icons.Default.Refresh, contentDescription = "Refresh chats")
+                    IconButton(
+                        onClick = {
+                            viewModel.refreshWhatsAppLists()
+                            viewModel.refreshContacts()
+                        }
+                    ) {
+                        Icon(Icons.Default.Refresh, contentDescription = "Refresh chats & contacts")
                     }
                 }
             )
@@ -134,6 +145,21 @@ fun AddChatScreen(
                         modifier = Modifier.testTag("picker_tab_$idx")
                     )
                 }
+            }
+
+            Surface(
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
+            ) {
+                Text(
+                    text = "Tip: You can also open any chat inside WhatsApp and tap the green '+ Deck' button (or Share Contact -> MultiChat Deck).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                )
             }
 
             if (state.selectedTab in 0..2) {
@@ -200,29 +226,99 @@ fun AddChatScreen(
                             )
                         }
                         if (!state.hasContactsPermission) {
-                            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                Column(
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                                    modifier = Modifier.padding(24.dp)
+                            Surface(
+                                color = MaterialTheme.colorScheme.tertiaryContainer,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                                 ) {
-                                    Text("Contacts permission is required to pick phone numbers.")
-                                    Button(
+                                    Text(
+                                        text = "Grant Contacts access to also include phonebook numbers.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    TextButton(
                                         onClick = { contactsPermissionLauncher.launch(Manifest.permission.READ_CONTACTS) },
                                         modifier = Modifier.testTag("grant_contacts_button")
                                     ) {
-                                        Text("Grant Contacts Access")
+                                        Text("Grant")
+                                    }
+                                }
+                            }
+                        }
+
+                        if (!state.contactsNotice.isNullOrBlank()) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.tertiaryContainer,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                            ) {
+                                Text(
+                                    text = state.contactsNotice.orEmpty(),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                    modifier = Modifier.padding(10.dp)
+                                )
+                            }
+                        }
+
+                        val filteredContacts = remember(state.contacts, state.searchQuery) {
+                            val q = state.searchQuery.trim().lowercase()
+                            if (q.isEmpty()) state.contacts
+                            else state.contacts.filter {
+                                it.displayName.lowercase().contains(q) || it.phoneNumber.contains(q)
+                            }
+                        }
+
+                        if (state.contactsLoading) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(16.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                CircularProgressIndicator()
+                            }
+                        } else if (filteredContacts.isEmpty()) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(24.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    Text(
+                                        text = if (state.contacts.isNotEmpty() && state.searchQuery.isNotBlank()) {
+                                            "No contacts match \"${state.searchQuery.trim()}\"."
+                                        } else {
+                                            "No contacts loaded yet. Tap Retry, or open any chat inside WhatsApp and tap '+ Deck'."
+                                        },
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Button(
+                                        onClick = { viewModel.refreshContacts() },
+                                        modifier = Modifier.testTag("retry_load_contacts")
+                                    ) {
+                                        Icon(Icons.Default.Refresh, contentDescription = null)
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Retry / Refresh")
                                     }
                                 }
                             }
                         } else {
-                            val filteredContacts = remember(state.contacts, state.searchQuery) {
-                                val q = state.searchQuery.trim().lowercase()
-                                if (q.isEmpty()) state.contacts
-                                else state.contacts.filter {
-                                    it.displayName.lowercase().contains(q) || it.phoneNumber.contains(q)
-                                }
-                            }
                             LazyColumn(modifier = Modifier.fillMaxSize()) {
                                 items(
                                     items = filteredContacts,

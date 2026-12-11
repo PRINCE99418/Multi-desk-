@@ -1,7 +1,11 @@
 package com.multichat.deck
 
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.biometric.BiometricManager
@@ -31,10 +35,12 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import com.multichat.deck.data.model.WhatsAppPackages
 import com.multichat.deck.data.prefs.DeckSettings
 import com.multichat.deck.ui.screens.AddChatScreen
 import com.multichat.deck.ui.screens.DeckScreen
@@ -45,6 +51,10 @@ import com.multichat.deck.ui.theme.MultiChatDeckTheme
 import com.multichat.deck.ui.viewmodel.AddChatViewModel
 import com.multichat.deck.ui.viewmodel.DeckViewModel
 import com.multichat.deck.ui.viewmodel.SetupDiagnosticsViewModel
+import com.multichat.deck.util.SharedContactParser
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 object DeckRoutes {
     const val DECK = "deck"
@@ -63,6 +73,7 @@ class MainActivity : FragmentActivity() {
         enableEdgeToEdge()
 
         val app = application as MultiChatApp
+        handleIncomingShareIntent(intent)
 
         setContent {
             val settings by app.settingsRepository.settingsFlow
@@ -99,6 +110,59 @@ class MainActivity : FragmentActivity() {
                         MultiChatNavHost()
                     }
                 }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingShareIntent(intent)
+    }
+
+    private fun handleIncomingShareIntent(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_SEND) return
+        val app = application as? MultiChatApp ?: return
+        val targetPkg = if (referrer?.host == WhatsAppPackages.WHATSAPP_BUSINESS) {
+            WhatsAppPackages.WHATSAPP_BUSINESS
+        } else {
+            WhatsAppPackages.WHATSAPP
+        }
+        val extraText = intent.getStringExtra(Intent.EXTRA_TEXT)
+        val extraSubject = intent.getStringExtra(Intent.EXTRA_SUBJECT)
+        val streamUri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(Intent.EXTRA_STREAM)
+        }
+
+        lifecycleScope.launch(Dispatchers.IO) {
+            val streamContent = streamUri?.let { uri ->
+                runCatching {
+                    contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                }.getOrNull()
+            }
+            val parsed = streamContent?.let { SharedContactParser.parseVCard(it) }
+                ?: extraText?.let { SharedContactParser.parseSharedText(it, extraSubject) }
+            if (parsed == null) {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "No phone number found in shared contact",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+                return@launch
+            }
+            val (addedNew, name) = app.repository.addSharedContact(targetPkg, parsed)
+            withContext(Dispatchers.Main) {
+                val msg = if (addedNew) {
+                    "Added \"$name\" to MultiChat Deck"
+                } else {
+                    "\"$name\" is already in MultiChat Deck"
+                }
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
             }
         }
     }

@@ -14,6 +14,7 @@ import com.multichat.deck.data.model.TagSendStatus
 import com.multichat.deck.data.model.buildMessageKey
 import com.multichat.deck.data.prefs.SettingsRepository
 import com.multichat.deck.root.RootShellHelper
+import com.multichat.deck.service.AccessibilityAutoSender
 import com.multichat.deck.service.NotificationReplyBridge
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -95,7 +96,7 @@ class DefaultSendTransport(
             }
         }
 
-        // Fallback to NotificationListener RemoteInput (always sent without quote)
+        // Fallback 2: NotificationListener RemoteInput (background, always sent without quote)
         val fallbackOk = NotificationReplyBridge.sendViaRemoteInput(
             context = context,
             pkg = pkg,
@@ -110,7 +111,24 @@ class DefaultSendTransport(
                 messageId = "notif_reply_${System.currentTimeMillis()}"
             )
         }
-        return primary
+
+        // Fallback 3: Guaranteed Accessibility Auto-Send (immune to WhatsApp obfuscation)
+        val accResult = AccessibilityAutoSender.send(
+            context = context,
+            pkg = pkg,
+            chatJid = chatJid,
+            displayName = displayName,
+            text = text,
+            isGroup = chatJid.endsWith("@g.us")
+        )
+        if (accResult.ok) {
+            return accResult
+        }
+
+        return SendResponse(
+            ok = false,
+            error = accResult.error ?: primary.error ?: "Send failed"
+        )
     }
 }
 

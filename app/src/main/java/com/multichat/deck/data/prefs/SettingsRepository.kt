@@ -34,7 +34,8 @@ data class DeckSettings(
     val hideNotificationPreview: Boolean = false,
     val jumpToNextNeedsReply: Boolean = false,
     val floatingBubbleEnabled: Boolean = false,
-    val whatsappContextMenuHookEnabled: Boolean = false,
+    val inWhatsAppAddButtonEnabled: Boolean = true,
+    val whatsappContextMenuHookEnabled: Boolean = true,
     val hiddenPickerKeys: Set<String> = emptySet()
 )
 
@@ -54,6 +55,7 @@ class SettingsRepository(private val context: Context) {
         val HIDE_NOTIF_PREVIEW = booleanPreferencesKey("hide_notif_preview")
         val JUMP_NEXT_NEEDS_REPLY = booleanPreferencesKey("jump_next_needs_reply")
         val FLOATING_BUBBLE = booleanPreferencesKey("floating_bubble")
+        val IN_WA_ADD_BUTTON = booleanPreferencesKey("in_wa_add_button")
         val WA_MENU_HOOK = booleanPreferencesKey("wa_menu_hook")
         val BRIDGE_AUTH_TOKEN = stringPreferencesKey("bridge_auth_token")
         val HIDDEN_PICKER_KEYS = stringSetPreferencesKey("hidden_picker_keys")
@@ -78,7 +80,8 @@ class SettingsRepository(private val context: Context) {
             hideNotificationPreview = prefs[Keys.HIDE_NOTIF_PREVIEW] ?: false,
             jumpToNextNeedsReply = prefs[Keys.JUMP_NEXT_NEEDS_REPLY] ?: false,
             floatingBubbleEnabled = prefs[Keys.FLOATING_BUBBLE] ?: false,
-            whatsappContextMenuHookEnabled = prefs[Keys.WA_MENU_HOOK] ?: false,
+            inWhatsAppAddButtonEnabled = prefs[Keys.IN_WA_ADD_BUTTON] ?: true,
+            whatsappContextMenuHookEnabled = prefs[Keys.WA_MENU_HOOK] ?: true,
             hiddenPickerKeys = prefs[Keys.HIDDEN_PICKER_KEYS] ?: emptySet()
         )
     }
@@ -143,6 +146,10 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setFloatingBubbleEnabled(enabled: Boolean) {
         context.deckSettingsStore.edit { it[Keys.FLOATING_BUBBLE] = enabled }
+    }
+
+    suspend fun setInWhatsAppAddButtonEnabled(enabled: Boolean) {
+        context.deckSettingsStore.edit { it[Keys.IN_WA_ADD_BUTTON] = enabled }
     }
 
     suspend fun setWhatsappContextMenuHookEnabled(enabled: Boolean) {

@@ -27,7 +27,7 @@ class ModuleEventQueue(private val contextProvider: () -> Context?) {
         private set
 
     @Volatile
-    var waMenuHookEnabled: Boolean = false
+    var waMenuHookEnabled: Boolean = true
         private set
 
     @Volatile
@@ -61,7 +61,7 @@ class ModuleEventQueue(private val contextProvider: () -> Context?) {
             )
             if (result != null && result.getBoolean("ok", false)) {
                 cachedBridgeToken = result.getString("token")
-                waMenuHookEnabled = result.getBoolean("waMenuHook", false)
+                waMenuHookEnabled = result.getBoolean("waMenuHook", true)
                 true
             } else {
                 false
@@ -104,7 +104,7 @@ class ModuleEventQueue(private val contextProvider: () -> Context?) {
             )
             if (result != null && result.getBoolean("pong", false)) {
                 cachedBridgeToken = result.getString("token")
-                waMenuHookEnabled = result.getBoolean("waMenuHook", false)
+                waMenuHookEnabled = result.getBoolean("waMenuHook", true)
                 true
             } else {
                 false

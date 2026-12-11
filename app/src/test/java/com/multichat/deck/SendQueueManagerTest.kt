@@ -478,4 +478,49 @@ class SendQueueManagerTest {
         assertEquals("READ", db.chatMessageDao().getMessagesForChat(chat.chatKey).first().deliveryStatus)
         com.multichat.deck.service.NotificationReplyBridge.clearTargetsForTest()
     }
+
+    @Test
+    fun `accessibility auto-sender extracts phone digits and shared contact parser parses vcard and links`() {
+        assertEquals(
+            "923001112233",
+            com.multichat.deck.service.AccessibilityAutoSender.extractPhoneDigitsForSend(
+                "923001112233:0@s.whatsapp.net",
+                "Ali"
+            )
+        )
+        assertEquals(
+            null,
+            com.multichat.deck.service.AccessibilityAutoSender.extractPhoneDigitsForSend(
+                "120363000999@g.us",
+                "Family Group"
+            )
+        )
+        assertEquals(
+            "923005556677",
+            com.multichat.deck.service.AccessibilityAutoSender.extractPhoneDigitsForSend(
+                "wa_name_unsaved@s.whatsapp.net",
+                "0300-555-6677"
+            )
+        )
+
+        val vcard = """
+            BEGIN:VCARD
+            VERSION:3.0
+            FN:Usman Tariq
+            TEL;TYPE=CELL:+92 321 765-4321
+            END:VCARD
+        """.trimIndent()
+        val parsedVcard = com.multichat.deck.util.SharedContactParser.parseVCard(vcard)
+        assertTrue(parsedVcard != null)
+        assertEquals("Usman Tariq", parsedVcard!!.displayName)
+        assertEquals("923217654321@s.whatsapp.net", parsedVcard.chatJid)
+
+        val parsedLink = com.multichat.deck.util.SharedContactParser.parseSharedText(
+            "Contact me at https://wa.me/923451234567",
+            subject = "Support Desk"
+        )
+        assertTrue(parsedLink != null)
+        assertEquals("Support Desk", parsedLink!!.displayName)
+        assertEquals("923451234567@s.whatsapp.net", parsedLink.chatJid)
+    }
 }

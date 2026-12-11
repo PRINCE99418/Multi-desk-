@@ -284,8 +284,22 @@ fun SettingsScreen(
                         }
                     )
                     SettingsToggleRow(
+                        title = "In-WhatsApp '+ Deck' button",
+                        subtitle = "Show a compact '+ Deck' pill when you open any chat in WhatsApp to add it with one tap",
+                        checked = settings.inWhatsAppAddButtonEnabled,
+                        onCheckedChange = { enabled ->
+                            if (enabled && !Settings.canDrawOverlays(context)) {
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("Grant Overlay permission in Setup Wizard first.")
+                                }
+                            } else {
+                                scope.launch { settingsRepo.setInWhatsAppAddButtonEnabled(enabled) }
+                            }
+                        }
+                    )
+                    SettingsToggleRow(
                         title = "WhatsApp long-press menu entry",
-                        subtitle = "Optional (off by default): add 'Add to MultiChat Deck' inside WhatsApp chat list",
+                        subtitle = "Add 'Add to MultiChat Deck' inside WhatsApp chat list context menu",
                         checked = settings.whatsappContextMenuHookEnabled,
                         onCheckedChange = { scope.launch { settingsRepo.setWhatsappContextMenuHookEnabled(it) } }
                     )

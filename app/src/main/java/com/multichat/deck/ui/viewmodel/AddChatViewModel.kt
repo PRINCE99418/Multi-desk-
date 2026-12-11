@@ -27,6 +27,8 @@ data class AddChatUiState(
     val w4bNotice: String? = null,
     val w4bLoading: Boolean = false,
     val contacts: List<PhoneContactItem> = emptyList(),
+    val contactsLoading: Boolean = false,
+    val contactsNotice: String? = null,
     val hasContactsPermission: Boolean = false,
     val contactsTargetPkg: String = WhatsAppPackages.WHATSAPP,
     val manualCountryCode: String = "92",
@@ -92,17 +94,54 @@ class AddChatViewModel(application: Application) : AndroidViewModel(application)
 
     fun refreshContacts() {
         val granted = ContactsHelper.hasContactsPermission(app)
-        _uiState.update { it.copy(hasContactsPermission = granted) }
-        if (granted) {
-            viewModelScope.launch {
-                val list = ContactsHelper.loadPhoneContacts(app)
-                _uiState.update { it.copy(contacts = list) }
+        val targetPkg = _uiState.value.contactsTargetPkg
+        _uiState.update { it.copy(hasContactsPermission = granted, contactsLoading = true, contactsNotice = null) }
+        viewModelScope.launch {
+            val phoneContacts = if (granted) ContactsHelper.loadPhoneContacts(app) else emptyList()
+            val waContacts = runCatching { repo.loadWhatsAppContacts(targetPkg) }.getOrDefault(emptyList())
+
+            // Merge & deduplicate by last 10 phone digits (preferring entries with a real display name)
+            val byTail = LinkedHashMap<String, PhoneContactItem>()
+            fun ingest(item: PhoneContactItem) {
+                val digits = item.phoneNumber.filter { it.isDigit() }
+                if (digits.length < 6) return
+                val tail = digits.takeLast(10)
+                val existing = byTail[tail]
+                if (existing == null) {
+                    byTail[tail] = item
+                } else {
+                    val existingIsNum = existing.displayName.filter { it.isLetter() }.isEmpty()
+                    val candidateHasLetters = item.displayName.filter { it.isLetter() }.isNotEmpty()
+                    if (existingIsNum && candidateHasLetters) {
+                        byTail[tail] = item
+                    }
+                }
+            }
+            waContacts.forEach(::ingest)
+            phoneContacts.forEach(::ingest)
+
+            val merged = byTail.values.sortedBy { it.displayName.lowercase() }
+            val notice = when {
+                merged.isEmpty() && granted ->
+                    "No contacts returned (MIUI Privacy Protection may be hiding phone contacts). Open any chat in WhatsApp & tap '+ Deck' or enter a number."
+                phoneContacts.isEmpty() && waContacts.isNotEmpty() ->
+                    "Loaded ${waContacts.size} contacts directly from WhatsApp."
+                else -> null
+            }
+            _uiState.update {
+                it.copy(
+                    contacts = merged,
+                    contactsLoading = false,
+                    contactsNotice = notice
+                )
             }
         }
     }
 
     fun setContactsTargetPkg(pkg: String) {
+        if (_uiState.value.contactsTargetPkg == pkg) return
         _uiState.update { it.copy(contactsTargetPkg = pkg) }
+        refreshContacts()
     }
 
     fun toggleChatSelection(item: SeenChatEntity) {
