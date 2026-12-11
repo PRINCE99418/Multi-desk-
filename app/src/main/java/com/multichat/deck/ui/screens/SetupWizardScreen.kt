@@ -138,7 +138,7 @@ fun SetupWizardScreen(
                     parts += if (w4bSt?.moduleActive == true) "Business: Active" else "Business: ${w4bSt?.lastError ?: "Inactive"}"
                 }
                 if (parts.isEmpty()) {
-                    append("Enable MultiChat Deck in LSPosed Manager, force stop WhatsApp/Business, and reopen.")
+                    append("Enable MultiChat Deck in LSPosed Manager; Ping auto-wakes WhatsApp in background when Root is granted.")
                 } else {
                     append(parts.joinToString("\n"))
                 }
@@ -154,12 +154,12 @@ fun SetupWizardScreen(
                 val waSt = state.bridgeStatuses[com.multichat.deck.data.model.WhatsAppPackages.WHATSAPP]
                 val w4bSt = state.bridgeStatuses[com.multichat.deck.data.model.WhatsAppPackages.WHATSAPP_BUSINESS]
                 val activeList = mutableListOf<String>()
-                if (waSt?.moduleActive == true) activeList += "com.whatsapp"
-                if (w4bSt?.moduleActive == true) activeList += "com.whatsapp.w4b"
+                if (waSt?.moduleActive == true || waSt?.scopeDetected == true) activeList += "com.whatsapp"
+                if (w4bSt?.moduleActive == true || w4bSt?.scopeDetected == true) activeList += "com.whatsapp.w4b"
                 if (activeList.isNotEmpty()) {
-                    append("Hooked scope active: ${activeList.joinToString(", ")}")
+                    append("Hooked scope confirmed: ${activeList.joinToString(", ")}")
                 } else {
-                    append("Select com.whatsapp / com.whatsapp.w4b in LSPosed module scope, force stop & open WhatsApp.")
+                    append("Select com.whatsapp / com.whatsapp.w4b in LSPosed module scope, force stop WhatsApp, and tap Verify.")
                 }
             },
             ok = state.scopeDetected,

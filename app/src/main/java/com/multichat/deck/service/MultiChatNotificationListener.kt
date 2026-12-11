@@ -97,8 +97,10 @@ class MultiChatNotificationListener : NotificationListenerService() {
             }
         }
 
-        // Only ingest notification body as a fallback when Xposed module is NOT active for this package
-        val xposedActiveForPkg = com.multichat.deck.bridge.BridgeStatusStore.statuses.value[pkg]?.moduleActive == true
+        // Only skip notification body when Xposed module is actively heartbeating (not stale from a killed session)
+        val pkgStatus = com.multichat.deck.bridge.BridgeStatusStore.statuses.value[pkg]
+        val xposedActiveForPkg = pkgStatus?.moduleActive == true &&
+            (System.currentTimeMillis() - pkgStatus.lastHeartbeatMs) < 90_000L
         if (xposedActiveForPkg) return
 
         val trimmedText = text.trim()

@@ -103,13 +103,24 @@ fun contactToJid(defaultCountryCode: String, rawNumber: String): String {
     }
 }
 
-private val PHONE_LOCAL_REGEX = Regex("^[0-9]{6,17}$")
-private val GROUP_LOCAL_REGEX = Regex("^[0-9-]{6,32}$")
-private val LID_LOCAL_REGEX = Regex("^[0-9]{5,24}$")
+private val PHONE_LOCAL_REGEX = Regex("^[0-9]{5,18}(:[0-9]{1,4})?$")
+private val GROUP_LOCAL_REGEX = Regex("^[0-9-]{6,40}$")
+private val LID_LOCAL_REGEX = Regex("^[0-9]{5,24}(:[0-9]{1,4})?$")
 private val COUNT_NEW_MSGS_REGEX = Regex("^\\d+\\s+new\\s+messages?$")
 private val MULTI_CHAT_SUMMARY_REGEX = Regex("^\\d+\\s+messages?\\s+from\\s+\\d+\\s+chats?$")
+private val SYNTHETIC_JUNK_LOCAL_PARTS = setOf(
+    "whatsapp",
+    "whatsappbusiness",
+    "status",
+    "you",
+    "whatsappweb",
+    "checkingfornewmessages",
+    "backingupmessages",
+    "backupinprogress",
+    "chat"
+)
 
-fun isValidWhatsAppChatJid(jid: String): Boolean {
+fun isValidWhatsAppChatJid(jid: String, allowSyntheticNotificationJid: Boolean = false): Boolean {
     val trimmed = jid.trim().lowercase()
     if (trimmed.isEmpty() || !trimmed.contains("@")) return false
     if (trimmed == "status@broadcast" || trimmed == "0@s.whatsapp.net" || trimmed == "server@s.whatsapp.net") {
@@ -119,9 +130,18 @@ fun isValidWhatsAppChatJid(jid: String): Boolean {
         return false
     }
     val local = trimmed.substringBefore("@")
+    if (local in SYNTHETIC_JUNK_LOCAL_PARTS) return false
+    if (local.endsWith("newmessages") || local.endsWith("newmessage")) return false
+
     return when {
-        trimmed.endsWith("@s.whatsapp.net") -> PHONE_LOCAL_REGEX.matches(local)
-        trimmed.endsWith("@g.us") -> GROUP_LOCAL_REGEX.matches(local)
+        trimmed.endsWith("@s.whatsapp.net") -> {
+            PHONE_LOCAL_REGEX.matches(local) ||
+                (allowSyntheticNotificationJid && local.any { it.isLetterOrDigit() })
+        }
+        trimmed.endsWith("@g.us") -> {
+            GROUP_LOCAL_REGEX.matches(local) ||
+                (allowSyntheticNotificationJid && local.any { it.isLetterOrDigit() })
+        }
         trimmed.endsWith("@lid") -> LID_LOCAL_REGEX.matches(local)
         else -> false
     }
@@ -174,13 +194,13 @@ fun isUselessPickerEntry(
     lastTimestamp: Long,
     source: String
 ): Boolean {
-    if (!isValidWhatsAppChatJid(chatJid)) return true
+    val allowSynthetic = source == "NOTIFICATION"
+    if (!isValidWhatsAppChatJid(chatJid, allowSyntheticNotificationJid = allowSynthetic)) return true
     val cleanName = displayName.trim()
     if (cleanName.isEmpty()) return true
     if (cleanName.lowercase() in setOf("whatsapp", "whatsapp business", "status", "you")) return true
     if (isUselessNotificationText(cleanName, lastMessagePreview)) return true
     if (chatJid.endsWith("@lid") && lastTimestamp <= 0L && lastMessagePreview.isBlank()) return true
-    if (source == "NOTIFICATION" && lastMessagePreview.isBlank()) return true
     return false
 }
 

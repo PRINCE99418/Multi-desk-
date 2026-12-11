@@ -374,4 +374,29 @@ class SendQueueManagerTest {
         assertEquals(1, seenChats.size)
         assertEquals(chat.chatJid, seenChats.first().chatJid)
     }
+
+    @Test
+    fun `notification bridged contact without existing DB chat stays in seen_chats`() = runBlocking {
+        val ingestor = DeckEventIngestor(db, settingsRepo)
+        val now = 1733875200000L
+
+        ingestor.ingest(
+            BridgeEvent.IncomingMessage(
+                pkg = "com.whatsapp",
+                chatJid = "rahulsharma@s.whatsapp.net",
+                isGroup = false,
+                senderJid = "rahulsharma@s.whatsapp.net",
+                senderName = "Rahul Sharma",
+                messageId = "notif_55_1",
+                text = "Bhai kab milenge?",
+                timestamp = now
+            ),
+            source = "NOTIFICATION"
+        )
+
+        val seenChats = db.seenChatDao().getByPackage("com.whatsapp")
+        assertEquals(1, seenChats.size)
+        assertEquals("Rahul Sharma", seenChats.first().displayName)
+        assertEquals("NOTIFICATION", seenChats.first().source)
+    }
 }

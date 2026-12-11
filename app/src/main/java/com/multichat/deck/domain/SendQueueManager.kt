@@ -1,6 +1,7 @@
 package com.multichat.deck.domain
 
 import android.content.Context
+import com.multichat.deck.bridge.BridgeEvent
 import com.multichat.deck.bridge.SendResponse
 import com.multichat.deck.bridge.SocketBridgeClient
 import com.multichat.deck.data.db.AppDatabase
@@ -12,6 +13,7 @@ import com.multichat.deck.data.model.DeliveryStatus
 import com.multichat.deck.data.model.TagSendStatus
 import com.multichat.deck.data.model.buildMessageKey
 import com.multichat.deck.data.prefs.SettingsRepository
+import com.multichat.deck.root.RootShellHelper
 import com.multichat.deck.service.NotificationReplyBridge
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -49,7 +51,7 @@ class DefaultSendTransport(
         quotedFromMe: Boolean,
         quotedParticipantJid: String?
     ): SendResponse {
-        val primary = socketBridgeClient.sendTextWithQuote(
+        var primary = socketBridgeClient.sendTextWithQuote(
             pkg = pkg,
             chatJid = chatJid,
             text = text,
@@ -58,6 +60,38 @@ class DefaultSendTransport(
             quotedParticipantJid = quotedParticipantJid
         )
         if (primary.ok) return primary
+
+        // If WhatsApp was closed/asleep, silently wake it via root and retry bridge send
+        val socketUnavailable = primary.error?.contains("Socket unavailable", ignoreCase = true) == true ||
+            primary.error?.contains("initializing", ignoreCase = true) == true
+        if (socketUnavailable && RootShellHelper.isRootGranted()) {
+            val woke = RootShellHelper.wakeWhatsAppBackground(pkg)
+            if (woke) {
+                var ready = false
+                repeat(8) {
+                    delay(250L)
+                    val ping = socketBridgeClient.pingAndSyncStatus(pkg)
+                    if (ping.ok) {
+                        val report = ping.statusJson?.let { BridgeEvent.fromJson(it) as? BridgeEvent.HookStatusReport }
+                        val scanning = report?.dexkitCacheVersion in setOf("initializing...", "scanning...")
+                        if (!scanning) {
+                            ready = true
+                            return@repeat
+                        }
+                    }
+                }
+                if (!ready) delay(400L)
+                primary = socketBridgeClient.sendTextWithQuote(
+                    pkg = pkg,
+                    chatJid = chatJid,
+                    text = text,
+                    quotedMessageId = quotedMessageId,
+                    quotedFromMe = quotedFromMe,
+                    quotedParticipantJid = quotedParticipantJid
+                )
+                if (primary.ok) return primary
+            }
+        }
 
         // Fallback to NotificationListener RemoteInput (always sent without quote)
         val fallbackOk = NotificationReplyBridge.sendViaRemoteInput(

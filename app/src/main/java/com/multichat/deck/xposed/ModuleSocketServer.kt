@@ -35,13 +35,14 @@ class ModuleSocketServer(
         val thread = Thread({
             val socketName = BridgeSockets.socketNameFor(pkg)
             var attempt = 0
-            while (attempt < 8) {
+            while (!Thread.currentThread().isInterrupted) {
                 attempt++
                 val err = runCatching {
                     LocalServerSocket(socketName).use { server ->
                         XposedBridge.log("MultiChatDeck socket listening on @$socketName")
-                        while (true) {
-                            val client = runCatching { server.accept() }.getOrNull() ?: continue
+                        attempt = 0
+                        while (!Thread.currentThread().isInterrupted) {
+                            val client = server.accept()
                             runCatching {
                                 client.use { sock ->
                                     sock.soTimeout = 4000
@@ -58,8 +59,11 @@ class ModuleSocketServer(
                     }
                 }.exceptionOrNull()
                 if (err != null) {
-                    XposedBridge.log("MultiChatDeck socket bind attempt $attempt failed ($socketName): ${err.message}")
-                    runCatching { Thread.sleep(450L) }
+                    if (attempt <= 3 || attempt % 15 == 0) {
+                        XposedBridge.log("MultiChatDeck socket bind attempt $attempt failed ($socketName): ${err.message}")
+                    }
+                    val backoffMs = (attempt * 450L).coerceIn(450L, 2500L)
+                    runCatching { Thread.sleep(backoffMs) }
                 } else {
                     break
                 }
@@ -94,7 +98,7 @@ class ModuleSocketServer(
             )
         }
 
-        if (!isTokenAuthorized(cmd.token)) {
+        if (!isTokenAuthorized(cmd.token, allowBootstrapOnNull = (cmd.action == "ping" || cmd.action == "status"))) {
             return SendResponse(ok = false, error = "auth_unauthorized")
         }
 
@@ -112,7 +116,7 @@ class ModuleSocketServer(
         }
     }
 
-    private fun isTokenAuthorized(token: String): Boolean {
+    private fun isTokenAuthorized(token: String, allowBootstrapOnNull: Boolean = false): Boolean {
         if (token.isBlank()) return false
         val known = activeToken ?: eventQueue.cachedBridgeToken
         if (known == null) {
@@ -121,6 +125,10 @@ class ModuleSocketServer(
             if (refreshed != null) {
                 activeToken = refreshed
                 return refreshed == token
+            }
+            if (allowBootstrapOnNull && token.length >= 8) {
+                activeToken = token
+                return true
             }
             return false
         }

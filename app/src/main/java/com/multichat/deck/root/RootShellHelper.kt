@@ -19,6 +19,13 @@ object RootShellHelper {
 
     suspend fun isRootGranted(): Boolean = withContext(Dispatchers.IO) {
         runCatching {
+            val cached = Shell.getCachedShell()
+            if (cached != null && cached.isAlive && cached.isRoot) {
+                return@withContext true
+            }
+            if (cached != null && !cached.isRoot) {
+                runCatching { cached.close() }
+            }
             Shell.getShell().isRoot
         }.getOrDefault(false)
     }
@@ -71,6 +78,60 @@ object RootShellHelper {
     suspend fun isBridgeSocketListeningInKernel(socketName: String): Boolean {
         val res = runSu("grep -q '@$socketName' /proc/net/unix && echo 1 || true")
         return res.ok && res.stdout.contains("1")
+    }
+
+    suspend fun isModuleMappedInProcess(pid: String): Boolean {
+        val cleanPid = pid.trim().split(" ").firstOrNull()?.filter { it.isDigit() } ?: return false
+        if (cleanPid.isEmpty()) return false
+        val res = runSu("grep -qiE 'multichat\\.deck|libdexkit' /proc/$cleanPid/maps && echo 1 || true")
+        return res.ok && res.stdout.contains("1")
+    }
+
+    suspend fun isScopeConfiguredInLspd(pkg: String): Boolean? {
+        val cmd = """
+            if command -v sqlite3 >/dev/null 2>&1 && [ -f /data/adb/lspd/config/modules_config.db ]; then
+              sqlite3 /data/adb/lspd/config/modules_config.db "SELECT m.enabled || '|' || COALESCE(s.app_pkg_name, '') FROM modules m LEFT JOIN scope s ON m.mid = s.mid WHERE m.module_pkg_name='com.multichat.deck';"
+            else
+              echo "UNAVAILABLE"
+            fi
+        """.trimIndent()
+        val res = runSu(cmd)
+        if (!res.ok || res.stdout.isBlank() || res.stdout.contains("UNAVAILABLE")) return null
+        val lines = res.stdout.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        if (lines.isEmpty()) return false
+        return lines.any { line ->
+            val parts = line.split("|")
+            val enabled = parts.getOrNull(0) == "1"
+            val scopePkg = parts.getOrNull(1).orEmpty()
+            enabled && scopePkg == pkg
+        }
+    }
+
+    suspend fun wakeWhatsAppBackground(pkg: String): Boolean = withContext(Dispatchers.IO) {
+        if (!isRootGranted()) return@withContext false
+        if (getProcessPid(pkg) != null) return@withContext true
+
+        // Discover main-process ContentProvider authorities to bring up Application without UI flash
+        val authRes = runSu(
+            "dumpsys package $pkg | sed -n '/ContentProvider Authorities:/,/Key Set Manager:/p' | grep -oE '\\[$pkg[^]]+\\]' | tr -d '[]' | head -n 6"
+        )
+        val discovered = if (authRes.ok && authRes.stdout.isNotBlank()) {
+            authRes.stdout.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        } else {
+            emptyList()
+        }
+        val candidates = (listOf(
+            "$pkg.androidx-startup",
+            "$pkg.firebaseinitprovider",
+            "$pkg.fileprovider",
+            "$pkg.provider.media"
+        ) + discovered).distinct()
+
+        for (authority in candidates) {
+            runSu("timeout 2 content query --user 0 --uri content://$authority/ >/dev/null 2>&1 || true")
+            if (getProcessPid(pkg) != null) return@withContext true
+        }
+        false
     }
 
     suspend fun testMiuiFreeformSupport(): String = withContext(Dispatchers.IO) {

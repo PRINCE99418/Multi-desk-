@@ -1,6 +1,8 @@
 package com.multichat.deck
 
 import android.app.Application
+import com.multichat.deck.bridge.BridgeEvent
+import com.multichat.deck.bridge.BridgeStatusStore
 import com.multichat.deck.bridge.SocketBridgeClient
 import com.multichat.deck.data.db.AppDatabase
 import com.multichat.deck.data.model.WhatsAppPackages
@@ -9,10 +11,12 @@ import com.multichat.deck.data.repo.DeckRepository
 import com.multichat.deck.domain.DeckBackupManager
 import com.multichat.deck.domain.DefaultSendTransport
 import com.multichat.deck.domain.SendQueueManager
+import com.multichat.deck.root.RootShellHelper
 import com.multichat.deck.root.WhatsAppDbReader
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 class MultiChatApp : Application() {
@@ -47,13 +51,35 @@ class MultiChatApp : Application() {
         )
 
         appScope.launch {
+            // Hydrate last known hook/scope status from bridge_logs so state survives cold restarts
+            runCatching {
+                database.bridgeLogDao().getRecentLogs(60)
+                    .filter { it.eventType == BridgeEvent.TYPE_HOOK_STATUS }
+                    .forEach { log ->
+                        val report = BridgeEvent.fromJson(log.payloadJson) as? BridgeEvent.HookStatusReport
+                        if (report != null && report.moduleActive) {
+                            BridgeStatusStore.hydrateHistoricalReport(report)
+                        }
+                    }
+            }
+
+            val rootGranted = RootShellHelper.isRootGranted()
             listOf(WhatsAppPackages.WHATSAPP, WhatsAppPackages.WHATSAPP_BUSINESS).forEach { pkg ->
                 val installed = runCatching {
                     packageManager.getPackageInfo(pkg, 0)
                     true
                 }.getOrDefault(false)
-                if (installed) {
-                    socketClient.pingAndSyncStatus(pkg)
+                if (!installed) return@forEach
+
+                val firstPing = socketClient.pingAndSyncStatus(pkg)
+                if (!firstPing.ok && rootGranted) {
+                    val pid = RootShellHelper.getProcessPid(pkg)
+                    if (pid == null && RootShellHelper.wakeWhatsAppBackground(pkg)) {
+                        repeat(6) {
+                            delay(250L)
+                            if (socketClient.pingAndSyncStatus(pkg).ok) return@forEach
+                        }
+                    }
                 }
             }
         }

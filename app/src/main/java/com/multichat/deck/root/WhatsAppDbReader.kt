@@ -21,6 +21,10 @@ sealed interface DbReadResult<out T> {
 
 class WhatsAppDbReader(private val context: Context) {
 
+    suspend fun prepareSnapshotDir(pkg: String): DbReadResult<File> = withContext(Dispatchers.IO) {
+        copyDatabasesReadOnly(pkg)
+    }
+
     suspend fun readRecentChats(pkg: String, limit: Int = 150): DbReadResult<List<SeenChatEntity>> =
         withContext(Dispatchers.IO) {
             val copyResult = copyDatabasesReadOnly(pkg)
@@ -45,10 +49,19 @@ class WhatsAppDbReader(private val context: Context) {
         val copyResult = copyDatabasesReadOnly(pkg)
         if (copyResult is DbReadResult.Error) return@withContext copyResult
         val dir = (copyResult as DbReadResult.Success).data
+        readChatHistoryFromSnapshotDir(dir, pkg, chatJid, limit)
+    }
+
+    fun readChatHistoryFromSnapshotDir(
+        dir: File,
+        pkg: String,
+        chatJid: String,
+        limit: Int = 100
+    ): DbReadResult<List<ChatMessageEntity>> {
         val msgstore = File(dir, "msgstore.db")
         val waDb = File(dir, "wa.db")
         val contactNames = if (waDb.exists()) readContactNamesMap(waDb) else emptyMap()
-        readMessagesFromMsgstoreCopy(msgstore, pkg, chatJid, contactNames, limit)
+        return readMessagesFromMsgstoreCopy(msgstore, pkg, chatJid, contactNames, limit)
     }
 
     private suspend fun copyDatabasesReadOnly(pkg: String): DbReadResult<File> {
@@ -59,12 +72,25 @@ class WhatsAppDbReader(private val context: Context) {
             )
         }
 
-        val srcDir = "/data/data/$pkg/databases"
-        val check = RootShellHelper.runSu("ls \"$srcDir/msgstore.db\"")
-        if (!check.ok) {
+        val candidates = listOf(
+            "/data/user/0/$pkg/databases",
+            "/data/data/$pkg/databases",
+            "/data/user/999/$pkg/databases"
+        )
+        var srcDir: String? = null
+        var lastCheckErr = ""
+        for (candidate in candidates) {
+            val check = RootShellHelper.runSu("[ -f \"$candidate/msgstore.db\" ] && echo OK")
+            if (check.ok && check.stdout.contains("OK")) {
+                srcDir = candidate
+                break
+            }
+            lastCheckErr = check.stderr.ifBlank { "msgstore.db missing in $candidate" }
+        }
+        if (srcDir == null) {
             return DbReadResult.Error(
-                userMessage = "WhatsApp database not found for $pkg. Showing chats seen by the module.",
-                diagnosticDetail = check.stderr.ifBlank { "msgstore.db missing in $srcDir" }
+                userMessage = "WhatsApp database not found for $pkg. Showing chats seen by the bridge.",
+                diagnosticDetail = lastCheckErr
             )
         }
 
@@ -73,8 +99,9 @@ class WhatsAppDbReader(private val context: Context) {
         }
         val uid = android.os.Process.myUid()
         val copyCmd = buildString {
+            append("rm -f \"${destDir.absolutePath}/\"msgstore.db* \"${destDir.absolutePath}/\"wa.db*; ")
             for (name in listOf("msgstore.db", "msgstore.db-wal", "msgstore.db-shm", "wa.db", "wa.db-wal", "wa.db-shm")) {
-                append("if [ -f \"$srcDir/$name\" ]; then cp -f \"$srcDir/$name\" \"${destDir.absolutePath}/$name\" && chown $uid:$uid \"${destDir.absolutePath}/$name\" && chmod 600 \"${destDir.absolutePath}/$name\"; fi; ")
+                append("if [ -f \"$srcDir/$name\" ]; then cp -f \"$srcDir/$name\" \"${destDir.absolutePath}/$name\" && ((chown $uid:$uid \"${destDir.absolutePath}/$name\" && chmod 600 \"${destDir.absolutePath}/$name\") || chmod 644 \"${destDir.absolutePath}/$name\"); fi; ")
             }
         }
         val res = RootShellHelper.runSu(copyCmd)
@@ -88,14 +115,43 @@ class WhatsAppDbReader(private val context: Context) {
         return DbReadResult.Success(destDir, "Copied read-only snapshot")
     }
 
+    private fun openSnapshotDatabase(dbFile: File): SQLiteDatabase {
+        val walFile = File("${dbFile.absolutePath}-wal")
+        val shmFile = File("${dbFile.absolutePath}-shm")
+        // If WAL exists with uncheckpointed pages in our isolated cache snapshot,
+        // opening our cache copy read-write briefly allows SQLite to merge WAL cleanly.
+        if (walFile.exists() && walFile.length() > 0L) {
+            runCatching {
+                SQLiteDatabase.openDatabase(
+                    dbFile.absolutePath,
+                    null,
+                    SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.NO_LOCALIZED_COLLATORS
+                ).use { rw ->
+                    rw.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null).close()
+                }
+            }
+        }
+        return runCatching {
+            SQLiteDatabase.openDatabase(
+                dbFile.absolutePath,
+                null,
+                SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS
+            )
+        }.getOrElse {
+            walFile.delete()
+            shmFile.delete()
+            SQLiteDatabase.openDatabase(
+                dbFile.absolutePath,
+                null,
+                SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS
+            )
+        }
+    }
+
     fun readContactNamesMap(waDbFile: File): Map<String, String> {
         val map = mutableMapOf<String, String>()
         runCatching {
-            SQLiteDatabase.openDatabase(
-                waDbFile.absolutePath,
-                null,
-                SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS
-            ).use { db ->
+            openSnapshotDatabase(waDbFile).use { db ->
                 val tables = getTables(db)
                 if ("wa_contacts" in tables) {
                     val cols = getColumns(db, "wa_contacts")
@@ -129,11 +185,7 @@ class WhatsAppDbReader(private val context: Context) {
         limit: Int = 150
     ): DbReadResult<List<SeenChatEntity>> {
         return runCatching {
-            SQLiteDatabase.openDatabase(
-                msgstoreFile.absolutePath,
-                null,
-                SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS
-            ).use { db ->
+            openSnapshotDatabase(msgstoreFile).use { db ->
                 val tables = getTables(db)
                 when {
                     "chat" in tables && "jid" in tables -> readModernChats(db, pkg, tables, contactNames, limit)
@@ -164,9 +216,24 @@ class WhatsAppDbReader(private val context: Context) {
         val msgTable = if ("message" in tables) "message" else if ("messages" in tables) "messages" else null
         val msgCols = if (msgTable != null) getColumns(db, msgTable) else emptySet()
 
-        val jidExpr = if ("raw_string" in jidCols) "j.raw_string" else "j.user || '@' || j.server"
-        val sortCol = listOf("sort_timestamp", "last_message_timestamp", "created_timestamp")
-            .firstOrNull { it in chatCols } ?: "_id"
+        val jidExpr = when {
+            "raw_string" in jidCols && "user" in jidCols && "server" in jidCols ->
+                "COALESCE(NULLIF(j.raw_string, ''), j.user || '@' || j.server)"
+            "raw_string" in jidCols -> "j.raw_string"
+            else -> "j.user || '@' || j.server"
+        }
+
+        val availSortCols = listOf("sort_timestamp", "last_message_timestamp", "created_timestamp")
+            .filter { it in chatCols }
+        val sortExpr = when {
+            availSortCols.size >= 2 -> availSortCols.joinToString(
+                prefix = "COALESCE(",
+                postfix = ", 0)"
+            ) { "NULLIF(c.$it, 0)" }
+            availSortCols.size == 1 -> "COALESCE(c.${availSortCols.first()}, 0)"
+            else -> "c._id"
+        }
+
         val subjectCol = if ("subject" in chatCols) "c.subject" else "NULL"
         val lastMsgIdCol = if ("last_message_row_id" in chatCols) "c.last_message_row_id" else null
 
@@ -179,10 +246,46 @@ class WhatsAppDbReader(private val context: Context) {
         }
         val hiddenFilter = if ("hidden" in chatCols) "AND COALESCE(c.hidden, 0) = 0" else ""
 
+        // Map @lid -> canonical phone JID when jid_map exists in modern WhatsApp
+        val lidToPhone = mutableMapOf<String, String>()
+        if ("jid_map" in tables) {
+            runCatching {
+                val lidExpr = if ("raw_string" in jidCols && "user" in jidCols && "server" in jidCols) {
+                    "COALESCE(NULLIF(jl.raw_string, ''), jl.user || '@' || jl.server)"
+                } else if ("raw_string" in jidCols) {
+                    "jl.raw_string"
+                } else {
+                    "jl.user || '@' || jl.server"
+                }
+                val phoneExpr = if ("raw_string" in jidCols && "user" in jidCols && "server" in jidCols) {
+                    "COALESCE(NULLIF(jp.raw_string, ''), jp.user || '@' || jp.server)"
+                } else if ("raw_string" in jidCols) {
+                    "jp.raw_string"
+                } else {
+                    "jp.user || '@' || jp.server"
+                }
+                db.rawQuery(
+                    """
+                    SELECT $lidExpr, $phoneExpr
+                    FROM jid_map jm
+                    JOIN jid jl ON jm.lid_row_id = jl._id
+                    JOIN jid jp ON jm.jid_row_id = jp._id
+                    """.trimIndent(),
+                    null
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        val lid = c.getString(0)?.takeIf { it.isNotBlank() } ?: continue
+                        val phone = c.getString(1)?.takeIf { it.isNotBlank() } ?: continue
+                        lidToPhone[lid] = phone
+                    }
+                }
+            }
+        }
+
         val sql = """
             SELECT $jidExpr AS chat_jid,
                    $subjectCol AS subject,
-                   c.$sortCol AS sort_ts,
+                   $sortExpr AS sort_ts,
                    $previewSelect AS preview
             FROM chat c
             JOIN jid j ON c.jid_row_id = j._id
@@ -190,23 +293,32 @@ class WhatsAppDbReader(private val context: Context) {
               AND $jidExpr != '0@s.whatsapp.net'
               AND $jidExpr != 'server@s.whatsapp.net'
               $hiddenFilter
-            ORDER BY c.$sortCol DESC
+            ORDER BY sort_ts DESC
             LIMIT ?
         """.trimIndent()
 
+        val deviceSuffixRegex = Regex(":[0-9]+@")
         val rawItems = mutableListOf<SeenChatEntity>()
         db.rawQuery(sql, arrayOf(limit.toString())).use { c ->
             while (c.moveToNext()) {
                 val jid = c.getString(0) ?: continue
                 if (!isValidWhatsAppChatJid(jid)) continue
+                val canonicalLookupJid = deviceSuffixRegex.replace(jid, "@")
                 val subject = c.getString(1)?.takeIf { it.isNotBlank() }
                 val ts = c.getLong(2)
                 val preview = sanitizePickerPreview(c.getString(3).orEmpty())
                 val isGroup = jid.endsWith("@g.us")
-                val resolvedName = subject ?: contactNames[jid]
-                if (jid.endsWith("@lid") && resolvedName == null && preview.isBlank()) continue
+                val mappedPhoneJid = if (jid.endsWith("@lid")) {
+                    lidToPhone[jid] ?: lidToPhone[canonicalLookupJid]
+                } else {
+                    null
+                }
+                val resolvedName = subject
+                    ?: contactNames[jid]
+                    ?: contactNames[canonicalLookupJid]
+                    ?: mappedPhoneJid?.let { contactNames[it] ?: contactNames[deviceSuffixRegex.replace(it, "@")] }
                 if (ts <= 0L && preview.isBlank() && resolvedName == null) continue
-                val name = resolvedName ?: jid.substringBefore("@")
+                val name = resolvedName ?: (mappedPhoneJid ?: canonicalLookupJid).substringBefore("@")
                 if (isUselessPickerEntry(jid, name, preview, ts, "WHATSAPP_DB")) continue
                 rawItems.add(
                     SeenChatEntity(
@@ -223,11 +335,15 @@ class WhatsAppDbReader(private val context: Context) {
             }
         }
         // Drop @lid rows that duplicate a canonical @s.whatsapp.net contact chat
+        val primaryJids = rawItems.filter { it.chatJid.endsWith("@s.whatsapp.net") }.mapTo(HashSet()) { it.chatJid }
         val primaryNames = rawItems
             .filter { it.chatJid.endsWith("@s.whatsapp.net") && it.displayName != it.chatJid.substringBefore("@") }
             .mapTo(HashSet()) { it.displayName.trim().lowercase() }
         val items = rawItems.filterNot { item ->
-            item.chatJid.endsWith("@lid") && item.displayName.trim().lowercase() in primaryNames
+            item.chatJid.endsWith("@lid") && (
+                lidToPhone[item.chatJid] in primaryJids ||
+                    item.displayName.trim().lowercase() in primaryNames
+                )
         }
         return DbReadResult.Success(items, "modern(chat+jid+${msgTable ?: "none"})")
     }
@@ -286,11 +402,7 @@ class WhatsAppDbReader(private val context: Context) {
         limit: Int = 100
     ): DbReadResult<List<ChatMessageEntity>> {
         return runCatching {
-            SQLiteDatabase.openDatabase(
-                msgstoreFile.absolutePath,
-                null,
-                SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS
-            ).use { db ->
+            openSnapshotDatabase(msgstoreFile).use { db ->
                 val tables = getTables(db)
                 when {
                     "message" in tables && "chat" in tables && "jid" in tables ->
@@ -321,7 +433,12 @@ class WhatsAppDbReader(private val context: Context) {
     ): DbReadResult<List<ChatMessageEntity>> {
         val mCols = getColumns(db, "message")
         val jCols = getColumns(db, "jid")
-        val jidExpr = if ("raw_string" in jCols) "j.raw_string" else "j.user || '@' || j.server"
+        val jidExpr = when {
+            "raw_string" in jCols && "user" in jCols && "server" in jCols ->
+                "COALESCE(NULLIF(j.raw_string, ''), j.user || '@' || j.server)"
+            "raw_string" in jCols -> "j.raw_string"
+            else -> "j.user || '@' || j.server"
+        }
 
         val textCol = listOf("text_data", "data").firstOrNull { it in mCols } ?: "''"
         val typeCol = if ("message_type" in mCols) "m.message_type" else "0"

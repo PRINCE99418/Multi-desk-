@@ -15,6 +15,7 @@ import com.multichat.deck.data.repo.ContactsHelper
 import com.multichat.deck.root.RootShellHelper
 import com.multichat.deck.service.AccessibilityBridgeStatus
 import com.multichat.deck.service.NotificationReplyBridge
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -72,11 +73,15 @@ class SetupDiagnosticsViewModel(application: Application) : AndroidViewModel(app
         NotificationReplyBridge.listenerConnected,
         AccessibilityBridgeStatus.connected
     ) { base, statuses, logs, notifConnected, accConnected ->
-        val waActive = statuses[WhatsAppPackages.WHATSAPP]?.moduleActive == true
-        val w4bActive = statuses[WhatsAppPackages.WHATSAPP_BUSINESS]?.moduleActive == true
+        val waSt = statuses[WhatsAppPackages.WHATSAPP]
+        val w4bSt = statuses[WhatsAppPackages.WHATSAPP_BUSINESS]
+        val waActive = waSt?.moduleActive == true
+        val w4bActive = w4bSt?.moduleActive == true
+        val scopeOk = waActive || w4bActive ||
+            waSt?.scopeDetected == true || w4bSt?.scopeDetected == true
         base.copy(
             moduleActive = waActive || w4bActive,
-            scopeDetected = waActive || w4bActive,
+            scopeDetected = scopeOk,
             notificationAccessEnabled = base.notificationAccessEnabled || notifConnected,
             accessibilityServiceEnabled = base.accessibilityServiceEnabled || accConnected,
             bridgeStatuses = statuses,
@@ -160,22 +165,59 @@ class SetupDiagnosticsViewModel(application: Application) : AndroidViewModel(app
 
     private suspend fun probeAndSyncPackage(pkg: String, rootGranted: Boolean): String? {
         val label = WhatsAppPackages.label(pkg)
-        val ping = repo.socketBridgeClient.pingAndSyncStatus(pkg)
+        var ping = repo.socketBridgeClient.pingAndSyncStatus(pkg)
         if (ping.ok) return null
 
-        val detailedError = if (rootGranted) {
-            val pid = RootShellHelper.getProcessPid(pkg)
-            val kernelSock = RootShellHelper.isBridgeSocketListeningInKernel(BridgeSockets.socketNameFor(pkg))
-            when {
-                pid == null -> "$label is not running yet. Open $label once, then tap Ping."
-                !kernelSock -> "$label is running (PID $pid) without bridge socket — enable MultiChat Deck + $pkg scope in LSPosed Manager, force-stop $label, and reopen it."
-                else -> "$label socket exists in kernel (PID $pid) but connection failed: ${ping.error ?: "unknown"}"
+        if (rootGranted) {
+            var pid = RootShellHelper.getProcessPid(pkg)
+            if (pid == null) {
+                if (RootShellHelper.wakeWhatsAppBackground(pkg)) {
+                    repeat(7) {
+                        delay(250L)
+                        ping = repo.socketBridgeClient.pingAndSyncStatus(pkg)
+                        if (ping.ok) return null
+                    }
+                    pid = RootShellHelper.getProcessPid(pkg)
+                }
+            } else {
+                // Process might be finishing Application.onCreate; quick retry once
+                delay(250L)
+                ping = repo.socketBridgeClient.pingAndSyncStatus(pkg)
+                if (ping.ok) return null
             }
-        } else {
-            "$label: ${ping.error ?: "Not active (open $label after enabling LSPosed scope)"}"
+
+            val kernelSock = RootShellHelper.isBridgeSocketListeningInKernel(BridgeSockets.socketNameFor(pkg))
+            val mapped = if (pid != null) RootShellHelper.isModuleMappedInProcess(pid) else false
+            val lspdScope = RootShellHelper.isScopeConfiguredInLspd(pkg)
+            val prevScope = BridgeStatusStore.statuses.value[pkg]?.scopeDetected
+
+            val resolvedScope: Boolean? = when {
+                mapped || kernelSock -> true
+                lspdScope != null -> lspdScope
+                pid == null && prevScope == true -> true
+                pid != null && !mapped -> false
+                else -> prevScope
+            }
+
+            val detailedError = when {
+                pid == null -> "$label process is sleeping (could not auto-wake in background). Open $label once or keep Root DB sync active."
+                kernelSock -> "$label socket exists in kernel (PID $pid) but handshake failed: ${ping.error ?: "unknown"}"
+                mapped -> "$label has MultiChat Deck loaded via LSPosed (PID $pid, scope OK), waiting for bridge socket initialization."
+                lspdScope == false -> "$label is running (PID $pid) WITHOUT MultiChat Deck — enable MultiChat Deck + $pkg scope in LSPosed Manager & force-stop $label."
+                else -> "$label is running (PID $pid) without bridge socket — check LSPosed scope for $pkg, force-stop $label, and reopen it."
+            }
+            BridgeStatusStore.markPingFailure(
+                pkg = pkg,
+                error = detailedError,
+                scopeDetected = resolvedScope,
+                processRunning = (pid != null)
+            )
+            return detailedError
         }
-        BridgeStatusStore.markPingFailure(pkg, detailedError)
-        return detailedError
+
+        val fallbackErr = "$label: ${ping.error ?: "Not active (grant root or open $label after enabling LSPosed scope)"}"
+        BridgeStatusStore.markPingFailure(pkg, fallbackErr)
+        return fallbackErr
     }
 
     fun fixRootAccess() {

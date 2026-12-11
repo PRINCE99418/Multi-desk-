@@ -11,6 +11,8 @@ import kotlinx.coroutines.flow.asStateFlow
 data class PackageBridgeStatus(
     val packageName: String,
     val moduleActive: Boolean = false,
+    val scopeDetected: Boolean? = null,
+    val processRunning: Boolean = false,
     val versionName: String = "Not detected",
     val versionCode: Long = 0L,
     val dexkitCacheVersion: String = "none",
@@ -39,9 +41,11 @@ object BridgeStatusStore {
 
     fun updateFromReport(report: BridgeEvent.HookStatusReport) {
         val current = _statuses.value.toMutableMap()
-        current[report.pkg] = PackageBridgeStatus(
-            packageName = report.pkg,
+        val prev = current[report.pkg] ?: PackageBridgeStatus(report.pkg)
+        current[report.pkg] = prev.copy(
             moduleActive = report.moduleActive,
+            scopeDetected = if (report.moduleActive) true else prev.scopeDetected,
+            processRunning = if (report.moduleActive) true else prev.processRunning,
             versionName = report.versionName,
             versionCode = report.versionCode,
             dexkitCacheVersion = report.dexkitCacheVersion,
@@ -52,22 +56,56 @@ object BridgeStatusStore {
         _statuses.value = current
     }
 
+    fun hydrateHistoricalReport(report: BridgeEvent.HookStatusReport) {
+        val current = _statuses.value.toMutableMap()
+        val prev = current[report.pkg] ?: PackageBridgeStatus(report.pkg)
+        if (prev.lastHeartbeatMs >= report.timestamp) return
+        current[report.pkg] = prev.copy(
+            scopeDetected = prev.scopeDetected ?: true,
+            versionName = report.versionName,
+            versionCode = report.versionCode,
+            dexkitCacheVersion = report.dexkitCacheVersion,
+            hooks = if (prev.hooks.isEmpty()) report.hooks else prev.hooks,
+            lastHeartbeatMs = report.timestamp
+        )
+        _statuses.value = current
+    }
+
+    fun updateDiagnostics(pkg: String, scopeDetected: Boolean?, processRunning: Boolean) {
+        val current = _statuses.value.toMutableMap()
+        val prev = current[pkg] ?: PackageBridgeStatus(pkg)
+        current[pkg] = prev.copy(
+            scopeDetected = scopeDetected ?: prev.scopeDetected,
+            processRunning = processRunning
+        )
+        _statuses.value = current
+    }
+
     fun markHeartbeat(pkg: String) {
         val current = _statuses.value.toMutableMap()
         val prev = current[pkg] ?: PackageBridgeStatus(pkg)
         current[pkg] = prev.copy(
             moduleActive = true,
+            scopeDetected = true,
+            processRunning = true,
             lastHeartbeatMs = System.currentTimeMillis(),
             lastError = null
         )
         _statuses.value = current
     }
 
-    fun markPingFailure(pkg: String, error: String) {
+    fun markPingFailure(
+        pkg: String,
+        error: String,
+        scopeDetected: Boolean? = null,
+        processRunning: Boolean = false
+    ) {
         val current = _statuses.value.toMutableMap()
         val prev = current[pkg] ?: PackageBridgeStatus(pkg)
         current[pkg] = prev.copy(
             moduleActive = false,
+            scopeDetected = scopeDetected ?: prev.scopeDetected,
+            processRunning = processRunning,
             lastError = error
         )
         _statuses.value = current

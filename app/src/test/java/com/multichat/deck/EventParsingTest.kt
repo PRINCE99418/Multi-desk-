@@ -130,4 +130,29 @@ class EventParsingTest {
         assertTrue(parsedStatus.moduleActive)
         assertEquals("found", parsedStatus.hooks["incoming_message"])
     }
+
+    @Test
+    fun `bridge status store preserves scope across sleep ping failures`() {
+        val pkg = "com.whatsapp"
+        val report = BridgeEvent.HookStatusReport(
+            pkg = pkg,
+            moduleActive = true,
+            versionName = "2.24.24.78",
+            versionCode = 24247800L,
+            dexkitCacheVersion = "schema1_vc24247800",
+            hooks = mapOf("incoming_message" to "found"),
+            timestamp = 1733875300000L
+        )
+        com.multichat.deck.bridge.BridgeStatusStore.updateFromReport(report)
+        com.multichat.deck.bridge.BridgeStatusStore.markPingFailure(
+            pkg = pkg,
+            error = "Sleeping",
+            scopeDetected = null,
+            processRunning = false
+        )
+        val afterSleep = com.multichat.deck.bridge.BridgeStatusStore.statuses.value[pkg]!!
+        assertFalse(afterSleep.moduleActive)
+        assertEquals(true, afterSleep.scopeDetected)
+        assertEquals("found", afterSleep.hooks["incoming_message"])
+    }
 }

@@ -166,7 +166,8 @@ fun AddChatScreen(
                     selectedKeys = state.selectedChatKeys,
                     existingDeckKeys = state.existingDeckKeys,
                     onToggle = { viewModel.toggleChatSelection(it) },
-                    onRequestDelete = { chatPendingDelete = it }
+                    onRequestDelete = { chatPendingDelete = it },
+                    onRefresh = { viewModel.refreshWhatsAppLists() }
                 )
 
                 1 -> PackageChatsList(
@@ -177,7 +178,8 @@ fun AddChatScreen(
                     selectedKeys = state.selectedChatKeys,
                     existingDeckKeys = state.existingDeckKeys,
                     onToggle = { viewModel.toggleChatSelection(it) },
-                    onRequestDelete = { chatPendingDelete = it }
+                    onRequestDelete = { chatPendingDelete = it },
+                    onRefresh = { viewModel.refreshWhatsAppLists() }
                 )
 
                 2 -> {
@@ -378,7 +380,8 @@ private fun PackageChatsList(
     selectedKeys: Set<String>,
     existingDeckKeys: Set<String>,
     onToggle: (SeenChatEntity) -> Unit,
-    onRequestDelete: (SeenChatEntity) -> Unit
+    onRequestDelete: (SeenChatEntity) -> Unit,
+    onRefresh: () -> Unit
 ) {
     val haptic = LocalHapticFeedback.current
     val filtered = remember(chats, query) {
@@ -415,11 +418,26 @@ private fun PackageChatsList(
         }
         if (!loading && filtered.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-                Text(
-                    text = "No chats found yet. Grant root for full WhatsApp DB reading or receive a message via the bridge.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    val emptyMsg = if (chats.isNotEmpty() && query.isNotBlank()) {
+                        "No chats match \"${query.trim()}\"."
+                    } else {
+                        "No chats found yet. Grant root for full WhatsApp DB reading or receive a message via notifications/bridge."
+                    }
+                    Text(
+                        text = emptyMsg,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Button(onClick = onRefresh, modifier = Modifier.testTag("retry_load_chats")) {
+                        Icon(Icons.Default.Refresh, contentDescription = null)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Retry / Refresh")
+                    }
+                }
             }
         } else {
             Text(

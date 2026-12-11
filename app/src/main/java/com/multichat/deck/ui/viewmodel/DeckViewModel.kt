@@ -20,6 +20,7 @@ import com.multichat.deck.domain.BatchValidationResult
 import com.multichat.deck.root.RootShellHelper
 import com.multichat.deck.service.FloatingDeckService
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -30,6 +31,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentHashMap
 
@@ -144,6 +146,13 @@ class DeckViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             settingsRepo.settingsFlow.collect { s ->
                 syncFloatingBubbleService(s.floatingBubbleEnabled)
+            }
+        }
+        // Keep deck chats and blue/double ticks synced via read-only DB snapshots even when WhatsApp is closed
+        viewModelScope.launch(Dispatchers.IO) {
+            while (isActive) {
+                runCatching { repo.syncAllDeckChatsFromDb() }
+                delay(6_000L)
             }
         }
     }

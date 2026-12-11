@@ -1,6 +1,7 @@
 package com.multichat.deck.xposed
 
 import android.app.Application
+import android.app.Instrumentation
 import android.content.Context
 import android.view.MenuItem
 import com.multichat.deck.bridge.BridgeEvent
@@ -14,6 +15,8 @@ import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
 import java.lang.ref.WeakReference
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class XposedEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
 
@@ -33,19 +36,107 @@ class XposedEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
         if (processName != pkg) return
 
         runCatching {
-            var appContextRef: WeakReference<Context>? = null
-            var hookSearchResult = HookSearchResult()
-            var latestStatusReport: BridgeEvent.HookStatusReport? = null
+            val appContextRef = AtomicReference<Context?>(null)
+            val hookSearchResultRef = AtomicReference(HookSearchResult())
+            val latestStatusReportRef = AtomicReference(
+                BridgeEvent.HookStatusReport(
+                    pkg = pkg,
+                    moduleActive = true,
+                    versionName = "loading...",
+                    versionCode = 0L,
+                    dexkitCacheVersion = "initializing...",
+                    hooks = mapOf("module_loaded" to "found")
+                )
+            )
+            val initStarted = AtomicBoolean(false)
 
-            val eventQueue = ModuleEventQueue { appContextRef?.get() }
+            val eventQueue = ModuleEventQueue { appContextRef.get() }
             val socketServer = ModuleSocketServer(
                 pkg = pkg,
-                contextProvider = { appContextRef?.get() },
+                contextProvider = { appContextRef.get() },
                 classLoader = lpparam.classLoader,
-                hookResultProvider = { hookSearchResult },
-                statusReportProvider = { latestStatusReport },
+                hookResultProvider = { hookSearchResultRef.get() },
+                statusReportProvider = { latestStatusReportRef.get() },
                 eventQueue = eventQueue
             )
+            // Start socket server right away so ping/handshake respond even before Application.onCreate finishes
+            socketServer.start()
+
+            fun startHooksInit(app: Application) {
+                if (app.packageName != pkg) return
+                if (!initStarted.compareAndSet(false, true)) return
+                val ctx = app.applicationContext ?: app
+                appContextRef.set(ctx)
+
+                Executors.newSingleThreadExecutor { r ->
+                    Thread(r, "MultiChatDeck-Init-$pkg").apply { isDaemon = true }
+                }.execute {
+                    val pkgInfo = runCatching { ctx.packageManager.getPackageInfo(pkg, 0) }.getOrNull()
+                    @Suppress("DEPRECATION")
+                    val versionCode = if (pkgInfo != null) {
+                        if (android.os.Build.VERSION.SDK_INT >= 28) {
+                            pkgInfo.longVersionCode
+                        } else {
+                            pkgInfo.versionCode.toLong()
+                        }
+                    } else {
+                        0L
+                    }
+                    val versionName = pkgInfo?.versionName ?: "unknown"
+
+                    val scanningReport = BridgeEvent.HookStatusReport(
+                        pkg = pkg,
+                        moduleActive = true,
+                        versionName = versionName,
+                        versionCode = versionCode,
+                        dexkitCacheVersion = "scanning...",
+                        hooks = mapOf("module_loaded" to "found")
+                    )
+                    latestStatusReportRef.set(scanningReport)
+
+                    runCatching {
+                        eventQueue.refreshHandshakeSettings()
+                        eventQueue.enqueueHookStatus(scanningReport)
+
+                        val targetApkPath = lpparam.appInfo?.sourceDir
+                            ?: ctx.applicationInfo.sourceDir
+                        val finder = DexKitHookFinder(
+                            context = ctx,
+                            pkg = pkg,
+                            apkPath = targetApkPath,
+                            versionCode = versionCode,
+                            moduleApkPath = moduleApkPath
+                        )
+                        val result = finder.findOrLoadHooks()
+                        hookSearchResultRef.set(result)
+
+                        installHooks(pkg, lpparam.classLoader, result, eventQueue)
+
+                        val finalReport = BridgeEvent.HookStatusReport(
+                            pkg = pkg,
+                            moduleActive = true,
+                            versionName = versionName,
+                            versionCode = versionCode,
+                            dexkitCacheVersion = result.dexkitCacheVersion,
+                            hooks = result.hookStatuses
+                        )
+                        latestStatusReportRef.set(finalReport)
+                        eventQueue.enqueueHookStatus(finalReport)
+                    }.onFailure { err ->
+                        XposedBridge.log("MultiChatDeck init failure in $pkg: ${err.message}")
+                        val errReport = BridgeEvent.HookStatusReport(
+                            pkg = pkg,
+                            moduleActive = true,
+                            versionName = versionName,
+                            versionCode = versionCode,
+                            dexkitCacheVersion = "init_error",
+                            hooks = mapOf("init_error" to (err.message ?: "unknown"))
+                        )
+                        latestStatusReportRef.set(errReport)
+                        eventQueue.enqueueHookStatus(errReport)
+                    }
+                }
+            }
 
             XposedHelpers.findAndHookMethod(
                 Application::class.java,
@@ -53,79 +144,24 @@ class XposedEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
                 object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         val app = param.thisObject as? Application ?: return
-                        if (app.packageName != pkg) return
-                        if (appContextRef?.get() != null) return
-                        val ctx = app.applicationContext ?: app
-                        appContextRef = WeakReference(ctx)
-
-                        Executors.newSingleThreadExecutor().execute {
-                            val pkgInfo = runCatching { ctx.packageManager.getPackageInfo(pkg, 0) }.getOrNull()
-                            @Suppress("DEPRECATION")
-                            val versionCode = if (pkgInfo != null) {
-                                if (android.os.Build.VERSION.SDK_INT >= 28) {
-                                    pkgInfo.longVersionCode
-                                } else {
-                                    pkgInfo.versionCode.toLong()
-                                }
-                            } else {
-                                0L
-                            }
-                            val versionName = pkgInfo?.versionName ?: "unknown"
-
-                            latestStatusReport = BridgeEvent.HookStatusReport(
-                                pkg = pkg,
-                                moduleActive = true,
-                                versionName = versionName,
-                                versionCode = versionCode,
-                                dexkitCacheVersion = "scanning...",
-                                hooks = mapOf("module_loaded" to "found")
-                            )
-
-                            runCatching {
-                                eventQueue.refreshHandshakeSettings()
-                                socketServer.start()
-
-                                val targetApkPath = lpparam.appInfo?.sourceDir
-                                    ?: ctx.applicationInfo.sourceDir
-                                val finder = DexKitHookFinder(
-                                    context = ctx,
-                                    pkg = pkg,
-                                    apkPath = targetApkPath,
-                                    versionCode = versionCode,
-                                    moduleApkPath = moduleApkPath
-                                )
-                                val result = finder.findOrLoadHooks()
-                                hookSearchResult = result
-
-                                installHooks(pkg, lpparam.classLoader, result, eventQueue)
-
-                                val finalReport = BridgeEvent.HookStatusReport(
-                                    pkg = pkg,
-                                    moduleActive = true,
-                                    versionName = versionName,
-                                    versionCode = versionCode,
-                                    dexkitCacheVersion = result.dexkitCacheVersion,
-                                    hooks = result.hookStatuses
-                                )
-                                latestStatusReport = finalReport
-                                eventQueue.enqueueHookStatus(finalReport)
-                            }.onFailure { err ->
-                                XposedBridge.log("MultiChatDeck init failure in $pkg: ${err.message}")
-                                val errReport = BridgeEvent.HookStatusReport(
-                                    pkg = pkg,
-                                    moduleActive = true,
-                                    versionName = versionName,
-                                    versionCode = versionCode,
-                                    dexkitCacheVersion = "init_error",
-                                    hooks = mapOf("init_error" to (err.message ?: "unknown"))
-                                )
-                                latestStatusReport = errReport
-                                eventQueue.enqueueHookStatus(errReport)
-                            }
-                        }
+                        startHooksInit(app)
                     }
                 }
             )
+
+            runCatching {
+                XposedHelpers.findAndHookMethod(
+                    Instrumentation::class.java,
+                    "callApplicationOnCreate",
+                    Application::class.java,
+                    object : XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            val app = param.args?.firstOrNull() as? Application ?: return
+                            startHooksInit(app)
+                        }
+                    }
+                )
+            }
         }.onFailure { err ->
             XposedBridge.log("MultiChatDeck handleLoadPackage failure ($pkg): ${err.message}")
         }

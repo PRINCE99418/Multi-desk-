@@ -151,4 +151,58 @@ class WhatsAppDbReaderTest {
 
         tempDir.deleteRecursively()
     }
+
+    @Test
+    fun `wal mode msgstore with null raw_string device suffix and jid_map resolves all real chats`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val tempDir = File(context.cacheDir, "test_wal_wa_${System.nanoTime()}").apply { mkdirs() }
+        val waDbFile = File(tempDir, "wa.db")
+        val msgstoreFile = File(tempDir, "msgstore.db")
+
+        SQLiteDatabase.openOrCreateDatabase(waDbFile, null).use { db ->
+            db.execSQL("CREATE TABLE wa_contacts (jid TEXT PRIMARY KEY, display_name TEXT, wa_name TEXT)")
+            db.execSQL("INSERT INTO wa_contacts VALUES ('923005556677@s.whatsapp.net', 'Bilal', 'Bilal')")
+            db.execSQL("INSERT INTO wa_contacts VALUES ('923007778899@s.whatsapp.net', 'Umar', 'Umar')")
+        }
+
+        SQLiteDatabase.openOrCreateDatabase(msgstoreFile, null).use { db ->
+            db.enableWriteAheadLogging()
+            db.execSQL("CREATE TABLE jid (_id INTEGER PRIMARY KEY, raw_string TEXT, user TEXT, server TEXT)")
+            db.execSQL("CREATE TABLE jid_map (lid_row_id INTEGER, jid_row_id INTEGER)")
+            db.execSQL("CREATE TABLE chat (_id INTEGER PRIMARY KEY, jid_row_id INTEGER, subject TEXT, sort_timestamp INTEGER, last_message_timestamp INTEGER, last_message_row_id INTEGER)")
+            db.execSQL("CREATE TABLE message (_id INTEGER PRIMARY KEY, key_id TEXT, chat_row_id INTEGER, sender_jid_row_id INTEGER, from_me INTEGER, timestamp INTEGER, text_data TEXT, message_type INTEGER, media_caption TEXT, status INTEGER)")
+
+            // Device suffix + NULL raw_string
+            db.execSQL("INSERT INTO jid VALUES (1, '923005556677:0@s.whatsapp.net', '923005556677', 's.whatsapp.net')")
+            db.execSQL("INSERT INTO jid VALUES (2, NULL, '923007778899', 's.whatsapp.net')")
+            // Standalone @lid mapped via jid_map where contact has no direct chat row
+            db.execSQL("INSERT INTO jid VALUES (3, '222333444555@lid', '222333444555', 'lid')")
+            db.execSQL("INSERT INTO jid VALUES (4, '923008889900@s.whatsapp.net', '923008889900', 's.whatsapp.net')")
+            db.execSQL("INSERT INTO jid_map VALUES (3, 4)")
+
+            db.execSQL("INSERT INTO chat VALUES (10, 1, NULL, 1733875200000, 1733875200000, 101)")
+            db.execSQL("INSERT INTO chat VALUES (11, 2, NULL, 0, 1733875100000, 102)")
+            db.execSQL("INSERT INTO chat VALUES (12, 3, NULL, 1733875000000, 1733875000000, 103)")
+
+            db.execSQL("INSERT INTO message VALUES (101, 'W1', 10, 1, 0, 1733875200000, 'From device suffix', 0, NULL, 4)")
+            db.execSQL("INSERT INTO message VALUES (102, 'W2', 11, 2, 0, 1733875100000, 'From null raw_string', 0, NULL, 4)")
+            db.execSQL("INSERT INTO message VALUES (103, 'W3', 12, 3, 0, 1733875000000, 'From lid chat', 0, NULL, 4)")
+        }
+
+        val reader = WhatsAppDbReader(context)
+        val contacts = reader.readContactNamesMap(waDbFile)
+        val chatsRes = reader.readChatsFromMsgstoreCopy(msgstoreFile, "com.whatsapp", contacts)
+        assertTrue(chatsRes is DbReadResult.Success)
+        val chats = (chatsRes as DbReadResult.Success).data
+        assertEquals(3, chats.size)
+        assertEquals("Bilal", chats.first { it.chatJid.startsWith("923005556677") }.displayName)
+        assertEquals("Umar", chats.first { it.chatJid == "923007778899@s.whatsapp.net" }.displayName)
+        assertEquals("923008889900", chats.first { it.chatJid == "222333444555@lid" }.displayName)
+
+        val msgsRes = reader.readMessagesFromMsgstoreCopy(msgstoreFile, "com.whatsapp", "923007778899@s.whatsapp.net", contacts)
+        assertTrue(msgsRes is DbReadResult.Success)
+        assertEquals("From null raw_string", (msgsRes as DbReadResult.Success).data.first().text)
+
+        tempDir.deleteRecursively()
+    }
 }

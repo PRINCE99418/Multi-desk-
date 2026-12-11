@@ -21,6 +21,9 @@ import com.multichat.deck.root.DbReadResult
 import com.multichat.deck.root.WhatsAppDbReader
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlin.math.abs
 
 data class PickerSourceResult(
     val chats: List<SeenChatEntity>,
@@ -217,6 +220,7 @@ class DeckRepository(
     }
 
     private val lastStatusSyncByChat = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val dbSyncMutex = Mutex()
 
     suspend fun syncRecentDeliveryStatuses(chat: DeckChatEntity) {
         val now = System.currentTimeMillis()
@@ -237,12 +241,97 @@ class DeckRepository(
             val match = dbMsgs.firstOrNull {
                 it.messageId == local.messageId ||
                     it.messageId == local.whatsappMessageId ||
-                    (local.text.isNotBlank() && it.text == local.text && kotlin.math.abs(it.timestamp - local.timestamp) < 30_000L)
+                    (local.text.isNotBlank() && it.text == local.text && abs(it.timestamp - local.timestamp) < 30_000L)
             } ?: continue
             if (match.deliveryStatus != local.deliveryStatus && statusRank(match.deliveryStatus) > statusRank(local.deliveryStatus)) {
                 db.chatMessageDao().linkWhatsAppMessageId(local.messageKey, match.messageId, match.deliveryStatus)
             }
         }
+    }
+
+    suspend fun syncAllDeckChatsFromDb(): Int = dbSyncMutex.withLock {
+        val allChats = db.deckChatDao().getAllDeckChats()
+        if (allChats.isEmpty()) return@withLock 0
+
+        val historyLimit = runCatching {
+            settingsRepository.settingsFlow.first().historyLimitPerChat
+        }.getOrDefault(500)
+
+        var syncedUpdates = 0
+        val byPkg = allChats.groupBy { it.packageName }
+        for ((pkg, chats) in byPkg) {
+            val snapRes = dbReader.prepareSnapshotDir(pkg)
+            if (snapRes !is DbReadResult.Success) continue
+            val dir = snapRes.data
+
+            for (chat in chats) {
+                val res = dbReader.readChatHistoryFromSnapshotDir(dir, pkg, chat.chatJid, limit = 25)
+                if (res !is DbReadResult.Success || res.data.isEmpty()) continue
+
+                val existingList = db.chatMessageDao().getMessagesForChat(chat.chatKey)
+                val byKey = existingList.associateBy { it.messageKey }
+                val byWaId = existingList.mapNotNull { msg ->
+                    val id = msg.whatsappMessageId ?: msg.messageId
+                    id to msg
+                }.toMap()
+
+                val toInsert = mutableListOf<ChatMessageEntity>()
+                var newIncomingCount = 0
+
+                for (dbMsg in res.data) {
+                    val matched = byKey[dbMsg.messageKey]
+                        ?: byWaId[dbMsg.messageId]
+                        ?: if (dbMsg.text.isNotBlank()) {
+                            existingList.firstOrNull { ex ->
+                                ex.fromMe == dbMsg.fromMe &&
+                                    ex.text == dbMsg.text &&
+                                    abs(ex.timestamp - dbMsg.timestamp) < if (dbMsg.fromMe) 35_000L else 60_000L
+                            }
+                        } else {
+                            null
+                        }
+
+                    if (matched != null) {
+                        if (dbMsg.fromMe && (statusRank(dbMsg.deliveryStatus) > statusRank(matched.deliveryStatus) || matched.whatsappMessageId == null)) {
+                            val best = if (statusRank(dbMsg.deliveryStatus) >= statusRank(matched.deliveryStatus)) {
+                                dbMsg.deliveryStatus
+                            } else {
+                                matched.deliveryStatus
+                            }
+                            db.chatMessageDao().linkWhatsAppMessageId(matched.messageKey, dbMsg.messageId, best)
+                            syncedUpdates++
+                        }
+                    } else {
+                        toInsert.add(dbMsg)
+                        if (!dbMsg.fromMe && dbMsg.timestamp > chat.lastMessageTimestamp) {
+                            newIncomingCount++
+                        }
+                    }
+                }
+
+                if (toInsert.isNotEmpty()) {
+                    db.chatMessageDao().insertAllIgnore(toInsert)
+                    syncedUpdates += toInsert.size
+                    db.chatMessageDao().trimChatHistory(chat.chatKey, historyLimit)
+                }
+
+                val latest = res.data.last()
+                if (latest.timestamp > chat.lastMessageTimestamp || newIncomingCount > 0) {
+                    val latestPreview = latest.text.ifBlank { "[${latest.messageType}]" }
+                    db.deckChatDao().upsert(
+                        chat.copy(
+                            lastMessageText = latestPreview,
+                            lastMessageType = latest.messageType,
+                            lastMessageFromMe = latest.fromMe,
+                            lastMessageTimestamp = maxOf(chat.lastMessageTimestamp, latest.timestamp),
+                            needsReply = if (!latest.fromMe) true else chat.needsReply,
+                            unreadCount = chat.unreadCount + newIncomingCount
+                        )
+                    )
+                }
+            }
+        }
+        syncedUpdates
     }
 
     private fun statusRank(s: String): Int = when (s.uppercase()) {

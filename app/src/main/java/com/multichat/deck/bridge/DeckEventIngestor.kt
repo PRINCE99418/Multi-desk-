@@ -60,7 +60,7 @@ class DeckEventIngestor(
                 } else {
                     event.chatJid
                 }
-                if (!isValidWhatsAppChatJid(resolvedJid)) {
+                if (!isValidWhatsAppChatJid(resolvedJid, allowSyntheticNotificationJid = (source == "NOTIFICATION"))) {
                     if (source == "XPOSED") {
                         BridgeStatusStore.markHeartbeat(event.pkg)
                     }
