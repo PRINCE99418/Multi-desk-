@@ -151,6 +151,18 @@ fun DiagnosticsScreen(
                             text = "WhatsApp Business: ${state.w4bInfo.versionName} (code ${state.w4bInfo.versionCode})",
                             style = MaterialTheme.typography.labelMedium
                         )
+                        if (state.rootGranted && (state.waInfo.installed || state.w4bInfo.installed)) {
+                            Spacer(Modifier.height(4.dp))
+                            OutlinedButton(
+                                onClick = { viewModel.restartWhatsAppBridge() },
+                                enabled = !state.restartingBridge,
+                                modifier = Modifier.testTag("diag_restart_all_wa")
+                            ) {
+                                Text(
+                                    if (state.restartingBridge) "Restarting WhatsApp..." else "Restart WA & Reload Hooks (Root)"
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -167,11 +179,27 @@ fun DiagnosticsScreen(
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                         modifier = Modifier.padding(12.dp)
                     ) {
-                        Text(
-                            text = "${WhatsAppPackages.label(pkgStatus.packageName)} (${pkgStatus.packageName})",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "${WhatsAppPackages.label(pkgStatus.packageName)} (${pkgStatus.packageName})",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (state.rootGranted) {
+                                OutlinedButton(
+                                    onClick = { viewModel.restartWhatsAppBridge(pkgStatus.packageName) },
+                                    enabled = !state.restartingBridge,
+                                    modifier = Modifier.testTag("diag_restart_${pkgStatus.packageName}")
+                                ) {
+                                    Text(if (state.restartingBridge) "..." else "Restart")
+                                }
+                            }
+                        }
                         Text(
                             text = if (pkgStatus.moduleActive) {
                                 "Bridge: CONNECTED · DexKit Cache: ${pkgStatus.dexkitCacheVersion}"

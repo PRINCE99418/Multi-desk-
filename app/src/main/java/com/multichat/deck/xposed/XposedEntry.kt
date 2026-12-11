@@ -18,6 +18,9 @@ import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
+import java.lang.ref.WeakReference
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -42,6 +45,14 @@ class XposedEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
         runCatching {
             val appContextRef = AtomicReference<Context?>(null)
             val hookSearchResultRef = AtomicReference(HookSearchResult())
+            val liveInstances = ConcurrentHashMap<String, WeakReference<Any>>()
+            val recentFMessages: MutableMap<String, WeakReference<Any>> = Collections.synchronizedMap(
+                object : LinkedHashMap<String, WeakReference<Any>>(64, 0.75f, true) {
+                    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, WeakReference<Any>>?): Boolean {
+                        return size > 120
+                    }
+                }
+            )
             val latestStatusReportRef = AtomicReference(
                 BridgeEvent.HookStatusReport(
                     pkg = pkg,
@@ -61,7 +72,9 @@ class XposedEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
                 classLoader = lpparam.classLoader,
                 hookResultProvider = { hookSearchResultRef.get() },
                 statusReportProvider = { latestStatusReportRef.get() },
-                eventQueue = eventQueue
+                eventQueue = eventQueue,
+                liveInstances = liveInstances,
+                recentFMessages = recentFMessages
             )
             eventQueue.attachCommandBinder(socketServer.commandBinder)
             // Keep legacy socket server as secondary fallback for older SELinux policies
@@ -137,7 +150,7 @@ class XposedEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
                         val result = finder.findOrLoadHooks()
                         hookSearchResultRef.set(result)
 
-                        installHooks(pkg, lpparam.classLoader, result, eventQueue)
+                        installHooks(pkg, lpparam.classLoader, result, eventQueue, liveInstances, recentFMessages)
 
                         val finalReport = BridgeEvent.HookStatusReport(
                             pkg = pkg,
@@ -202,8 +215,29 @@ class XposedEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
         pkg: String,
         classLoader: ClassLoader,
         result: HookSearchResult,
-        eventQueue: ModuleEventQueue
+        eventQueue: ModuleEventQueue,
+        liveInstances: ConcurrentHashMap<String, WeakReference<Any>>,
+        recentFMessages: MutableMap<String, WeakReference<Any>>
     ) {
+        // 0. Capture live DI instances for send & mark-read classes (WhatsApp uses Dagger/Hilt, not static singletons)
+        listOfNotNull(result.sendQuotedText, result.sendPlainText, result.markChatRead)
+            .distinctBy { it.className to it.methodName }
+            .forEach { target ->
+                runCatching {
+                    val cls = XposedHelpers.findClass(target.className, classLoader)
+                    val captureHook = object : XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            val obj = param.thisObject ?: return
+                            liveInstances[cls.name] = WeakReference(obj)
+                        }
+                    }
+                    runCatching { XposedBridge.hookAllConstructors(cls, captureHook) }
+                    runCatching { XposedBridge.hookAllMethods(cls, target.methodName, captureHook) }
+                }.onFailure {
+                    XposedBridge.log("MultiChatDeck instance capture hook skipped (${target.className}): ${it.message}")
+                }
+            }
+
         // 1. Incoming / inserted message hook
         result.incomingMessage?.let { target ->
             runCatching {
@@ -218,6 +252,11 @@ class XposedEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
                                     arg != null && !arg.javaClass.name.startsWith("java.")
                                 } ?: return
                                 val event = extractMessageEvent(pkg, fmsg) ?: return
+                                when (event) {
+                                    is BridgeEvent.IncomingMessage -> recentFMessages[event.messageId] = WeakReference(fmsg)
+                                    is BridgeEvent.OutgoingMessage -> recentFMessages[event.messageId] = WeakReference(fmsg)
+                                    else -> Unit
+                                }
                                 eventQueue.enqueueEvent(event)
                             }
                         }
@@ -245,6 +284,11 @@ class XposedEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
                                     arg is Int && arg in setOf(0, 4, 5, 8, 13, 17)
                                 } as? Int
                                 val event = extractMessageEvent(pkg, fmsg, argStatus) ?: return
+                                when (event) {
+                                    is BridgeEvent.IncomingMessage -> recentFMessages[event.messageId] = WeakReference(fmsg)
+                                    is BridgeEvent.OutgoingMessage -> recentFMessages[event.messageId] = WeakReference(fmsg)
+                                    else -> Unit
+                                }
                                 eventQueue.enqueueEvent(event)
                                 if (event is BridgeEvent.OutgoingMessage &&
                                     (event.status == "DELIVERED" || event.status == "READ")

@@ -5,6 +5,7 @@ import de.robv.android.xposed.XposedBridge
 import org.luckypray.dexkit.DexKitBridge
 import org.luckypray.dexkit.query.FindClass
 import org.luckypray.dexkit.query.FindMethod
+import org.luckypray.dexkit.query.enums.StringMatchType
 import org.luckypray.dexkit.query.matchers.ClassMatcher
 import org.luckypray.dexkit.query.matchers.MethodMatcher
 import org.luckypray.dexkit.result.MethodData
@@ -52,7 +53,7 @@ class DexKitHookFinder(
     private val moduleApkPath: String? = null
 ) {
     companion object {
-        const val CACHE_SCHEMA_VERSION = 2
+        const val CACHE_SCHEMA_VERSION = 3
         private const val PREFS_NAME = "multichat_deck_dexkit_cache"
 
         const val HOOK_INCOMING = "incoming_message"
@@ -96,7 +97,7 @@ class DexKitHookFinder(
                 statuses[HOOK_OUTGOING_STATUS] = if (outgoing != null) "found" else "missing:no_status_signature"
 
                 val sendQuoted = findSendQuotedMethod(bridge)
-                val sendPlain = findSendPlainMethod(bridge)
+                val sendPlain = findSendPlainMethod(bridge) ?: sendQuoted
                 statuses[HOOK_SEND_QUOTED] = when {
                     sendQuoted != null -> "found"
                     sendPlain != null -> "missing:quote_param_fallback_plain"
@@ -146,6 +147,13 @@ class DexKitHookFinder(
                     MethodMatcher.create().usingStrings("MessageHandlerCallback")
                 )
             ).firstOrNull()?.toDiscovered()
+            ?: bridge.findMethod(
+                FindMethod.create().matcher(
+                    MethodMatcher.create()
+                        .addUsingString("msgstore/add", StringMatchType.Contains, true)
+                        .paramCount(1..5)
+                )
+            ).firstOrNull()?.toDiscovered()
     }.getOrNull()
 
     private fun findOutgoingStatusMethod(bridge: DexKitBridge): DiscoveredMethod? = runCatching {
@@ -169,56 +177,115 @@ class DexKitHookFinder(
                     MethodMatcher.create().usingStrings("receipt_device_timestamp")
                 )
             ).firstOrNull()?.toDiscovered()
-    }.getOrNull()
-
-    private fun findSendQuotedMethod(bridge: DexKitBridge): DiscoveredMethod? = runCatching {
-        val sendClasses = bridge.findClass(
-            FindClass.create().matcher(
-                ClassMatcher.create().usingStrings("sendMessage", "quoted")
-            )
-        )
-        for (cls in sendClasses) {
-            val m = cls.findMethod(
-                FindMethod.create().matcher(
-                    MethodMatcher.create()
-                        .paramCount(3..10)
-                        .usingStrings("sendMessage")
-                )
-            ).firstOrNull { method ->
-                method.paramTypeNames.any { it == "java.lang.String" }
-            }
-            if (m != null) return@runCatching m.toDiscovered()
-        }
-        bridge.findMethod(
-            FindMethod.create().matcher(
-                MethodMatcher.create()
-                    .usingStrings("UserActions/sendTextMessage")
-                    .paramCount(3..12)
-            )
-        ).firstOrNull { m ->
-            m.paramTypeNames.any { it == "java.lang.String" }
-        }?.toDiscovered()
-    }.getOrNull()
-
-    private fun findSendPlainMethod(bridge: DexKitBridge): DiscoveredMethod? = runCatching {
-        bridge.findMethod(
-            FindMethod.create().matcher(
-                MethodMatcher.create()
-                    .usingStrings("sendTextMessage")
-                    .paramCount(2..12)
-            )
-        ).firstOrNull { m ->
-            m.paramTypeNames.any { it == "java.lang.String" }
-        }?.toDiscovered()
             ?: bridge.findMethod(
                 FindMethod.create().matcher(
                     MethodMatcher.create()
-                        .usingStrings("useractions/sendmessage")
-                        .paramCount(2..12)
+                        .addUsingString("msgstore/update", StringMatchType.Contains, true)
+                        .paramCount(1..5)
                 )
-            ).firstOrNull { m ->
-                m.paramTypeNames.any { it == "java.lang.String" }
-            }?.toDiscovered()
+            ).firstOrNull()?.toDiscovered()
+            ?: bridge.findMethod(
+                FindMethod.create().matcher(
+                    MethodMatcher.create()
+                        .addUsingString("receipt_device_timestamp", StringMatchType.Contains, true)
+                        .paramCount(1..5)
+                )
+            ).firstOrNull()?.toDiscovered()
+    }.getOrNull()
+
+    private fun isPlausibleSendMethod(method: MethodData, requireQuoteSlot: Boolean): Boolean {
+        if (method.methodName == "<init>" || method.methodName == "<clinit>") return false
+        val params = method.paramTypeNames
+        val minParams = if (requireQuoteSlot) 4 else 2
+        if (params.size !in minParams..16) return false
+        if (method.returnTypeName == "java.lang.String") return false
+        val hasTextString = params.any { it == "java.lang.String" }
+        val hasRecipient = params.any {
+            it == "java.util.List" ||
+                it == "java.util.Collection" ||
+                it.contains("Jid", ignoreCase = true)
+        }
+        if (!hasTextString || !hasRecipient) return false
+        if (requireQuoteSlot) {
+            val hasNonTrivialObj = params.any { p ->
+                p != "java.lang.String" &&
+                    p != "java.util.List" &&
+                    p != "java.util.Collection" &&
+                    !p.contains("Jid", ignoreCase = true) &&
+                    p !in PRIMITIVE_AND_BOXED
+            }
+            if (!hasNonTrivialObj) return false
+        }
+        return true
+    }
+
+    private fun findSendQuotedMethod(bridge: DexKitBridge): DiscoveredMethod? = runCatching {
+        // 1. Direct method-level substring signatures used by WhatsApp UserActions across 2.24–2.26+
+        val directPatterns = listOf(
+            "UserActions/sendTextMessage",
+            "useractions/sendmessage",
+            "sendTextMessage",
+            "sendMessage/quoted",
+            "UserActions/sendMessage"
+        )
+        for (pattern in directPatterns) {
+            val hit = bridge.findMethod(
+                FindMethod.create().matcher(
+                    MethodMatcher.create()
+                        .addUsingString(pattern, StringMatchType.Contains, true)
+                        .paramCount(4..16)
+                )
+            ).firstOrNull { isPlausibleSendMethod(it, requireQuoteSlot = true) }
+            if (hit != null) return@runCatching hit.toDiscovered()
+        }
+
+        // 2. Class-level UserActions discovery: locate the send coordinator class then pick its (List/Jid, String, ..., FMessage, ...) method
+        val classPatterns = listOf(
+            "UserActions/sendMessage",
+            "useractions/send",
+            "sendTextMessage",
+            "sendMessage/"
+        )
+        for (pattern in classPatterns) {
+            val sendClasses = bridge.findClass(
+                FindClass.create().matcher(
+                    ClassMatcher.create().addUsingString(pattern, StringMatchType.Contains, true)
+                )
+            )
+            for (cls in sendClasses) {
+                val methods = cls.findMethod(
+                    FindMethod.create().matcher(
+                        MethodMatcher.create().paramCount(4..16)
+                    )
+                )
+                val preferred = methods.firstOrNull { m ->
+                    isPlausibleSendMethod(m, requireQuoteSlot = true) &&
+                        m.paramTypeNames.any { it == "java.util.List" }
+                } ?: methods.firstOrNull { isPlausibleSendMethod(it, requireQuoteSlot = true) }
+                if (preferred != null) return@runCatching preferred.toDiscovered()
+            }
+        }
+        null
+    }.getOrNull()
+
+    private fun findSendPlainMethod(bridge: DexKitBridge): DiscoveredMethod? = runCatching {
+        val directPatterns = listOf(
+            "sendTextMessage",
+            "useractions/send",
+            "UserActions/sendMessage",
+            "sendMessage/"
+        )
+        for (pattern in directPatterns) {
+            val hit = bridge.findMethod(
+                FindMethod.create().matcher(
+                    MethodMatcher.create()
+                        .addUsingString(pattern, StringMatchType.Contains, true)
+                        .paramCount(2..16)
+                )
+            ).firstOrNull { isPlausibleSendMethod(it, requireQuoteSlot = false) }
+            if (hit != null) return@runCatching hit.toDiscovered()
+        }
+        null
     }.getOrNull()
 
     private fun findMarkReadMethod(bridge: DexKitBridge): DiscoveredMethod? = runCatching {
@@ -227,7 +294,19 @@ class DexKitHookFinder(
                 MethodMatcher.create().usingStrings("markChatAsRead")
             )
         ).firstOrNull()?.toDiscovered()
+            ?: bridge.findMethod(
+                FindMethod.create().matcher(
+                    MethodMatcher.create()
+                        .addUsingString("markChatAsRead", StringMatchType.Contains, true)
+                        .paramCount(1..4)
+                )
+            ).firstOrNull()?.toDiscovered()
     }.getOrNull()
+
+    private val PRIMITIVE_AND_BOXED = setOf(
+        "boolean", "byte", "short", "int", "long", "float", "double", "char",
+        "java.lang.Boolean", "java.lang.Integer", "java.lang.Long"
+    )
 
     private fun findChatListContextMenuMethod(bridge: DexKitBridge): DiscoveredMethod? = runCatching {
         val classes = bridge.findClass(

@@ -163,9 +163,9 @@ class DeckEventIngestor(
                     db.chatMessageDao().findRecentByText(
                         chatKey = chatKey,
                         fromMe = true,
-                        text = event.text,
-                        minTs = event.timestamp - 25_000L,
-                        maxTs = event.timestamp + 25_000L
+                        text = event.text.trim(),
+                        minTs = event.timestamp - 120_000L,
+                        maxTs = event.timestamp + 120_000L
                     )
                 } else {
                     null

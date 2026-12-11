@@ -99,6 +99,7 @@ class DefaultSendTransport(
         val fallbackOk = NotificationReplyBridge.sendViaRemoteInput(
             context = context,
             pkg = pkg,
+            chatJid = chatJid,
             displayName = displayName,
             text = text
         )

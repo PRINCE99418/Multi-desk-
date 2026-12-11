@@ -399,4 +399,83 @@ class SendQueueManagerTest {
         assertEquals("Rahul Sharma", seenChats.first().displayName)
         assertEquals("NOTIFICATION", seenChats.first().source)
     }
+
+    @Test
+    fun `notification reply bridge matches count suffix formatted phone and upgrades sent_without_quote to read`() = runBlocking {
+        com.multichat.deck.service.NotificationReplyBridge.clearTargetsForTest()
+        val remoteInput = android.app.RemoteInput.Builder("reply_key").build()
+        val pendingIntent = android.app.PendingIntent.getBroadcast(
+            context,
+            0,
+            android.content.Intent("com.multichat.deck.TEST_REPLY"),
+            android.app.PendingIntent.FLAG_IMMUTABLE
+        )
+        val action = android.app.Notification.Action.Builder(0, "Reply", pendingIntent)
+            .addRemoteInput(remoteInput)
+            .build()
+
+        // 1. Registered with WhatsApp's "(3 messages)" suffix
+        com.multichat.deck.service.NotificationReplyBridge.registerTarget(
+            pkg = "com.whatsapp",
+            title = "\u200EAli Khan (3 messages)",
+            action = action,
+            remoteInput = remoteInput
+        )
+        // 2. Registered with formatted international phone number
+        com.multichat.deck.service.NotificationReplyBridge.registerTarget(
+            pkg = "com.whatsapp.w4b",
+            title = "+92 300 555-6677",
+            action = action,
+            remoteInput = remoteInput
+        )
+
+        val matchedByName = com.multichat.deck.service.NotificationReplyBridge.findBestTarget(
+            pkg = "com.whatsapp",
+            chatJid = "923001112233@s.whatsapp.net",
+            displayName = "Ali Khan"
+        )
+        assertTrue(matchedByName != null)
+
+        val matchedByPhone = com.multichat.deck.service.NotificationReplyBridge.findBestTarget(
+            pkg = "com.whatsapp.w4b",
+            chatJid = "923005556677@s.whatsapp.net",
+            displayName = "Unknown Customer"
+        )
+        assertTrue(matchedByPhone != null)
+
+        // Verify SENT_WITHOUT_QUOTE upgrades cleanly to DELIVERED -> READ
+        val transport = SendTransport { _, _, _, _, _, _, _ ->
+            SendResponse(ok = true, sentWithoutQuote = true, messageId = "notif_reply_1")
+        }
+        val queue = SendQueueManager(db, settingsRepo, transport)
+        val ingestor = DeckEventIngestor(db, settingsRepo)
+        val chat = DeckChatEntity(
+            chatKey = "com.whatsapp:923001112233@s.whatsapp.net",
+            packageName = "com.whatsapp",
+            chatJid = "923001112233@s.whatsapp.net",
+            displayName = "Ali Khan"
+        )
+        db.deckChatDao().upsert(chat)
+
+        queue.enqueuePlainReply(chat, "Fallback reply")
+        delay(400L)
+        assertEquals("SENT_WITHOUT_QUOTE", db.chatMessageDao().getMessagesForChat(chat.chatKey).first().deliveryStatus)
+
+        ingestor.ingest(
+            BridgeEvent.OutgoingMessage(
+                pkg = "com.whatsapp",
+                chatJid = chat.chatJid,
+                isGroup = false,
+                senderJid = "me",
+                senderName = "You",
+                messageId = "WA_FB_99",
+                text = "Fallback reply",
+                timestamp = System.currentTimeMillis(),
+                status = "READ"
+            ),
+            source = "XPOSED"
+        )
+        assertEquals("READ", db.chatMessageDao().getMessagesForChat(chat.chatKey).first().deliveryStatus)
+        com.multichat.deck.service.NotificationReplyBridge.clearTargetsForTest()
+    }
 }

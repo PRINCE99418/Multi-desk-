@@ -15,6 +15,9 @@ import de.robv.android.xposed.XposedHelpers
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import java.lang.ref.WeakReference
+import java.lang.reflect.Modifier
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -25,7 +28,9 @@ class ModuleSocketServer(
     private val classLoader: ClassLoader,
     private val hookResultProvider: () -> HookSearchResult,
     private val statusReportProvider: () -> com.multichat.deck.bridge.BridgeEvent.HookStatusReport?,
-    private val eventQueue: ModuleEventQueue
+    private val eventQueue: ModuleEventQueue,
+    private val liveInstances: ConcurrentHashMap<String, WeakReference<Any>> = ConcurrentHashMap(),
+    private val recentFMessages: MutableMap<String, WeakReference<Any>> = ConcurrentHashMap()
 ) {
     private val started = AtomicBoolean(false)
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -176,10 +181,9 @@ class ModuleSocketServer(
                 } else {
                     plainHook ?: quotedHook!!
                 }
-                val usedQuote = targetHook == quotedHook && !cmd.quotedMessageId.isNullOrBlank()
                 val cls = XposedHelpers.findClass(targetHook.className, classLoader)
                 val jidObj = buildJidObject(cmd.chatJid)
-                val quotedObj = if (usedQuote) buildQuotedFMessage(cmd) else null
+                val quotedObj = if (!cmd.quotedMessageId.isNullOrBlank()) buildQuotedFMessage(cmd) else null
 
                 val method = cls.declaredMethods.firstOrNull {
                     it.name == targetHook.methodName && it.parameterTypes.size == targetHook.paramTypes.size
@@ -188,18 +192,27 @@ class ModuleSocketServer(
                     SendResponse(ok = false, error = "hook_missing:send_method_resolution")
                 } else {
                     method.isAccessible = true
-                    val args = buildSendArgs(method.parameterTypes, jidObj, cmd.text, quotedObj)
-                    val instance = resolveSingletonOrNull(cls)
-                    method.invoke(instance, *args)
-                    val msgId = "mcd_${System.currentTimeMillis()}"
-                    SendResponse(
-                        ok = true,
-                        sentWithoutQuote = !cmd.quotedMessageId.isNullOrBlank() && !usedQuote,
-                        messageId = msgId
-                    )
+                    val isStatic = Modifier.isStatic(method.modifiers)
+                    val instance = if (isStatic) null else resolveInstanceOrNull(cls)
+                    if (!isStatic && instance == null) {
+                        SendResponse(
+                            ok = false,
+                            error = "send_instance_not_ready: open a chat in WhatsApp once to initialize sender"
+                        )
+                    } else {
+                        val (args, quoteBound) = buildSendArgs(method.parameterTypes, jidObj, cmd.text, quotedObj)
+                        method.invoke(instance, *args)
+                        val msgId = "mcd_${System.currentTimeMillis()}"
+                        SendResponse(
+                            ok = true,
+                            sentWithoutQuote = !cmd.quotedMessageId.isNullOrBlank() && !quoteBound,
+                            messageId = msgId
+                        )
+                    }
                 }
             }.getOrElse { err ->
-                SendResponse(ok = false, error = "send_invoke_failed: ${err.message}")
+                val cause = err.cause?.message ?: err.message ?: "unknown"
+                SendResponse(ok = false, error = "send_invoke_failed: $cause")
             }
             latch.countDown()
         }
@@ -221,18 +234,23 @@ class ModuleSocketServer(
                 val method = cls.declaredMethods.firstOrNull { it.name == hook.methodName }
                 if (method != null && jidObj != null) {
                     method.isAccessible = true
-                    val instance = resolveSingletonOrNull(cls)
-                    if (method.parameterTypes.size == 1) {
-                        method.invoke(instance, jidObj)
-                    } else if (method.parameterTypes.size == 2) {
-                        method.invoke(instance, jidObj, true)
+                    val isStatic = Modifier.isStatic(method.modifiers)
+                    val instance = if (isStatic) null else resolveInstanceOrNull(cls)
+                    if (!isStatic && instance == null) {
+                        SendResponse(ok = false, error = "mark_read_instance_not_ready")
+                    } else {
+                        when (method.parameterTypes.size) {
+                            1 -> method.invoke(instance, jidObj)
+                            2 -> method.invoke(instance, jidObj, true)
+                            else -> return@runCatching SendResponse(ok = false, error = "hook_missing:mark_read_params")
+                        }
+                        SendResponse(ok = true)
                     }
-                    SendResponse(ok = true)
                 } else {
                     SendResponse(ok = false, error = "hook_missing:mark_read_params")
                 }
             }.getOrElse { err ->
-                SendResponse(ok = false, error = "mark_read_failed: ${err.message}")
+                SendResponse(ok = false, error = "mark_read_failed: ${err.cause?.message ?: err.message}")
             }
             latch.countDown()
         }
@@ -241,25 +259,57 @@ class ModuleSocketServer(
     }
 
     private fun buildJidObject(rawJid: String): Any? {
-        return runCatching {
-            val jidClass = XposedHelpers.findClassIfExists("com.whatsapp.jid.Jid", classLoader)
-                ?: return@runCatching rawJid
-            val method = jidClass.methods.firstOrNull {
-                java.lang.reflect.Modifier.isStatic(it.modifiers) &&
-                    it.parameterTypes.size == 1 &&
-                    it.parameterTypes[0] == String::class.java
-            }
-            method?.invoke(null, rawJid) ?: rawJid
-        }.getOrDefault(rawJid)
+        val cleanJid = Regex(":[0-9]+@").replace(rawJid, "@")
+        val candidateClasses = when {
+            cleanJid.endsWith("@g.us") -> listOf(
+                "com.whatsapp.jid.GroupJid",
+                "com.whatsapp.jid.Jid"
+            )
+            cleanJid.endsWith("@lid") -> listOf(
+                "com.whatsapp.jid.LidUserJid",
+                "com.whatsapp.jid.UserJid",
+                "com.whatsapp.jid.Jid"
+            )
+            else -> listOf(
+                "com.whatsapp.jid.UserJid",
+                "com.whatsapp.jid.PhoneUserJid",
+                "com.whatsapp.jid.Jid"
+            )
+        }
+        for (className in candidateClasses) {
+            val parsed = runCatching {
+                val cls = XposedHelpers.findClassIfExists(className, classLoader) ?: return@runCatching null
+                val factory = cls.methods.firstOrNull { m ->
+                    Modifier.isStatic(m.modifiers) &&
+                        m.parameterTypes.size == 1 &&
+                        m.parameterTypes[0] == String::class.java &&
+                        m.returnType != Void.TYPE &&
+                        m.returnType != String::class.java &&
+                        m.returnType.name.contains("Jid", ignoreCase = true)
+                } ?: cls.declaredMethods.firstOrNull { m ->
+                    Modifier.isStatic(m.modifiers) &&
+                        m.parameterTypes.size == 1 &&
+                        m.parameterTypes[0] == String::class.java &&
+                        m.returnType != Void.TYPE &&
+                        m.returnType != String::class.java &&
+                        m.returnType.name.contains("Jid", ignoreCase = true)
+                }
+                factory?.apply { isAccessible = true }?.invoke(null, cleanJid)
+            }.getOrNull()
+            if (parsed != null) return parsed
+        }
+        return cleanJid
     }
 
     private fun buildQuotedFMessage(cmd: SendCommand): Any? {
-        // Attempt to construct/lookup minimal FMessage key wrapper when available in WhatsApp classLoader
+        val quotedId = cmd.quotedMessageId ?: return null
+        // 1. Prefer real live FMessage object captured by incoming/outgoing hooks
+        recentFMessages[quotedId]?.get()?.let { return it }
+        // 2. Fallback to reflective FMessage key wrapper if available
         return runCatching {
-            val ctx = contextProvider() ?: return@runCatching null
-            val keyCls = XposedHelpers.findClassIfExists("X.1JB", classLoader) // fallback only if present; primary path uses reflection over loaded FMessage classes
-            if (keyCls != null && cmd.quotedMessageId != null) {
-                XposedHelpers.newInstance(keyCls, buildJidObject(cmd.chatJid), cmd.quotedMessageId, cmd.quotedFromMe)
+            val keyCls = XposedHelpers.findClassIfExists("X.1JB", classLoader)
+            if (keyCls != null) {
+                XposedHelpers.newInstance(keyCls, buildJidObject(cmd.chatJid), quotedId, cmd.quotedFromMe)
             } else {
                 null
             }
@@ -271,25 +321,107 @@ class ModuleSocketServer(
         jidObj: Any?,
         text: String,
         quotedObj: Any?
-    ): Array<Any?> {
-        return Array(paramTypes.size) { index ->
+    ): Pair<Array<Any?>, Boolean> {
+        var usedListForJid = false
+        var usedStringForText = false
+        var quoteBound = false
+
+        val args = Array<Any?>(paramTypes.size) { index ->
             val p = paramTypes[index]
             when {
-                p == String::class.java -> text
-                p.name.contains("Jid", ignoreCase = true) -> jidObj
+                p == String::class.java -> {
+                    if (!usedStringForText) {
+                        usedStringForText = true
+                        text
+                    } else {
+                        null
+                    }
+                }
+                p == java.util.List::class.java || p == java.util.Collection::class.java -> {
+                    if (!usedListForJid) {
+                        usedListForJid = true
+                        if (jidObj != null) arrayListOf(jidObj) else arrayListOf<Any>()
+                    } else {
+                        arrayListOf<Any>()
+                    }
+                }
+                p == java.util.Set::class.java -> emptySet<Any>()
+                p == java.util.Map::class.java -> emptyMap<Any, Any>()
+                p.name.contains("Jid", ignoreCase = true) -> {
+                    if (jidObj != null && p.isInstance(jidObj)) jidObj else null
+                }
+                quotedObj != null && !quoteBound && p.isInstance(quotedObj) -> {
+                    quoteBound = true
+                    quotedObj
+                }
                 p == Boolean::class.javaPrimitiveType || p == Boolean::class.java -> false
                 p == Int::class.javaPrimitiveType || p == Int::class.java -> 0
-                p == Long::class.javaPrimitiveType || p == Long::class.java -> System.currentTimeMillis()
-                quotedObj != null && p.isAssignableFrom(quotedObj.javaClass) -> quotedObj
+                p == Long::class.javaPrimitiveType || p == Long::class.java -> 0L
+                p == Float::class.javaPrimitiveType || p == Float::class.java -> 0f
+                p == Double::class.javaPrimitiveType || p == Double::class.java -> 0.0
                 else -> null
             }
         }
+        return args to quoteBound
+    }
+
+    private fun resolveInstanceOrNull(cls: Class<*>): Any? {
+        // 1. Live instance captured via constructor/method hook
+        liveInstances[cls.name]?.get()?.let { return it }
+        // 2. Static singleton field on the class itself
+        resolveSingletonOrNull(cls)?.let {
+            liveInstances[cls.name] = WeakReference(it)
+            return it
+        }
+        // 3. Shallow read-only scan of Application fields (e.g. Dagger/Hilt component holder)
+        val app = contextProvider() ?: return null
+        return runCatching {
+            val queue = ArrayDeque<Pair<Any, Int>>()
+            val visited = HashSet<Int>()
+            queue.add(app to 0)
+            visited.add(System.identityHashCode(app))
+            var inspected = 0
+
+            while (queue.isNotEmpty() && inspected < 80) {
+                val (current, depth) = queue.removeFirst()
+                if (cls.isInstance(current)) {
+                    liveInstances[cls.name] = WeakReference(current)
+                    return@runCatching current
+                }
+                if (depth >= 2) continue
+                var c: Class<*>? = current.javaClass
+                while (c != null && c != Any::class.java && inspected < 80) {
+                    for (field in c.declaredFields) {
+                        if (Modifier.isStatic(field.modifiers)) continue
+                        if (field.type.isPrimitive) continue
+                        inspected++
+                        val value = runCatching {
+                            field.isAccessible = true
+                            field.get(current)
+                        }.getOrNull() ?: continue
+                        if (cls.isInstance(value)) {
+                            liveInstances[cls.name] = WeakReference(value)
+                            return@runCatching value
+                        }
+                        val id = System.identityHashCode(value)
+                        if (depth < 1 && visited.add(id)) {
+                            val name = value.javaClass.name
+                            if (!name.startsWith("java.") && !name.startsWith("android.")) {
+                                queue.add(value to (depth + 1))
+                            }
+                        }
+                    }
+                    c = c.superclass
+                }
+            }
+            null
+        }.getOrNull()
     }
 
     private fun resolveSingletonOrNull(cls: Class<*>): Any? {
         return runCatching {
             cls.declaredFields.firstOrNull {
-                java.lang.reflect.Modifier.isStatic(it.modifiers) && cls.isAssignableFrom(it.type)
+                Modifier.isStatic(it.modifiers) && cls.isAssignableFrom(it.type)
             }?.apply { isAccessible = true }?.get(null)
         }.getOrNull()
     }

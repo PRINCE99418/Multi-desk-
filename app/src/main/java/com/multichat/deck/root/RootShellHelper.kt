@@ -140,6 +140,13 @@ object RootShellHelper {
         return res.ok
     }
 
+    suspend fun forceRestartWhatsAppBackground(pkg: String): Boolean = withContext(Dispatchers.IO) {
+        if (!isRootGranted()) return@withContext false
+        runSu("am force-stop $pkg")
+        kotlinx.coroutines.delay(500L)
+        wakeWhatsAppBackground(pkg)
+    }
+
     suspend fun testMiuiFreeformSupport(): String = withContext(Dispatchers.IO) {
         val sb = StringBuilder()
         val rootOk = isRootGranted()

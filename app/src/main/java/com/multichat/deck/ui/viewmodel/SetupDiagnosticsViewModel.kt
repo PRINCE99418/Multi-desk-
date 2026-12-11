@@ -57,7 +57,8 @@ data class SetupDiagnosticsUiState(
     val bridgeStatuses: Map<String, PackageBridgeStatus> = emptyMap(),
     val bridgeLogs: List<BridgeLogEntity> = emptyList(),
     val testSendOutput: String? = null,
-    val freeformProbeOutput: String? = null
+    val freeformProbeOutput: String? = null,
+    val restartingBridge: Boolean = false
 )
 
 class SetupDiagnosticsViewModel(application: Application) : AndroidViewModel(application) {
@@ -154,6 +155,46 @@ class SetupDiagnosticsViewModel(application: Application) : AndroidViewModel(app
 
     fun pingAndVerifyModule() {
         refreshAllChecks(showPingDiagnosticBanner = true)
+    }
+
+    fun restartWhatsAppBridge(targetPkg: String? = null) {
+        viewModelScope.launch {
+            if (!RootShellHelper.isRootGranted()) {
+                _baseState.update {
+                    it.copy(lastActionError = "Root access is required to restart WhatsApp automatically.")
+                }
+                return@launch
+            }
+            _baseState.update { it.copy(restartingBridge = true, lastActionError = null) }
+            val waInfo = queryPackageInfo(WhatsAppPackages.WHATSAPP)
+            val w4bInfo = queryPackageInfo(WhatsAppPackages.WHATSAPP_BUSINESS)
+            val targets = if (targetPkg != null) {
+                listOf(targetPkg)
+            } else {
+                buildList {
+                    if (waInfo.installed) add(WhatsAppPackages.WHATSAPP)
+                    if (w4bInfo.installed) add(WhatsAppPackages.WHATSAPP_BUSINESS)
+                }
+            }
+
+            for (pkg in targets) {
+                RootShellHelper.forceRestartWhatsAppBackground(pkg)
+                repeat(12) {
+                    delay(350L)
+                    val ping = repo.socketBridgeClient.pingAndSyncStatus(pkg)
+                    if (ping.ok) {
+                        val report = ping.statusJson?.let {
+                            com.multichat.deck.bridge.BridgeEvent.fromJson(it) as? com.multichat.deck.bridge.BridgeEvent.HookStatusReport
+                        }
+                        if (report?.dexkitCacheVersion !in setOf("initializing...", "scanning...")) {
+                            return@repeat
+                        }
+                    }
+                }
+            }
+            _baseState.update { it.copy(restartingBridge = false) }
+            refreshAllChecks(showPingDiagnosticBanner = true)
+        }
     }
 
     fun launchTargetApp(pkg: String) {

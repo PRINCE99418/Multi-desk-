@@ -225,26 +225,44 @@ class DeckRepository(
     suspend fun syncRecentDeliveryStatuses(chat: DeckChatEntity) {
         val now = System.currentTimeMillis()
         val lastSync = lastStatusSyncByChat[chat.chatKey] ?: 0L
-        if (now - lastSync < 10_000L) return
+        if (now - lastSync < 2_500L) return
         lastStatusSyncByChat[chat.chatKey] = now
 
         val recent = db.chatMessageDao().getMessagesForChat(chat.chatKey)
-            .takeLast(25)
-            .filter { it.fromMe && (it.deliveryStatus == "SENT" || it.deliveryStatus == "DELIVERED" || it.deliveryStatus == "SENDING") }
+            .takeLast(30)
+            .filter {
+                it.fromMe && it.deliveryStatus in setOf("SENDING", "SENT", "SENT_WITHOUT_QUOTE", "DELIVERED")
+            }
         if (recent.isEmpty()) return
 
-        val res = dbReader.readChatHistory(chat.packageName, chat.chatJid, limit = 30)
+        val res = dbReader.readChatHistory(chat.packageName, chat.chatJid, limit = 35)
         if (res !is DbReadResult.Success || res.data.isEmpty()) return
 
         val dbMsgs = res.data.filter { it.fromMe }
+        val usedDbIds = HashSet<String>()
         for (local in recent) {
+            val localTrim = local.text.trim()
             val match = dbMsgs.firstOrNull {
-                it.messageId == local.messageId ||
-                    it.messageId == local.whatsappMessageId ||
-                    (local.text.isNotBlank() && it.text == local.text && abs(it.timestamp - local.timestamp) < 30_000L)
+                it.messageId == local.messageId || it.messageId == local.whatsappMessageId
+            } ?: if (localTrim.isNotBlank()) {
+                dbMsgs.filter {
+                    it.messageId !in usedDbIds &&
+                        it.text.trim() == localTrim &&
+                        abs(it.timestamp - local.timestamp) < 120_000L
+                }.minByOrNull { abs(it.timestamp - local.timestamp) }
+            } else {
+                null
             } ?: continue
+            usedDbIds.add(match.messageId)
             if (match.deliveryStatus != local.deliveryStatus && statusRank(match.deliveryStatus) > statusRank(local.deliveryStatus)) {
                 db.chatMessageDao().linkWhatsAppMessageId(local.messageKey, match.messageId, match.deliveryStatus)
+            } else if (local.whatsappMessageId == null) {
+                val best = if (statusRank(match.deliveryStatus) >= statusRank(local.deliveryStatus)) {
+                    match.deliveryStatus
+                } else {
+                    local.deliveryStatus
+                }
+                db.chatMessageDao().linkWhatsAppMessageId(local.messageKey, match.messageId, best)
             }
         }
     }
@@ -265,33 +283,41 @@ class DeckRepository(
             val dir = snapRes.data
 
             for (chat in chats) {
-                val res = dbReader.readChatHistoryFromSnapshotDir(dir, pkg, chat.chatJid, limit = 25)
+                val res = dbReader.readChatHistoryFromSnapshotDir(dir, pkg, chat.chatJid, limit = 30)
                 if (res !is DbReadResult.Success || res.data.isEmpty()) continue
 
                 val existingList = db.chatMessageDao().getMessagesForChat(chat.chatKey)
                 val byKey = existingList.associateBy { it.messageKey }
-                val byWaId = existingList.mapNotNull { msg ->
-                    val id = msg.whatsappMessageId ?: msg.messageId
-                    id to msg
-                }.toMap()
+                val byWaId = LinkedHashMap<String, ChatMessageEntity>()
+                existingList.forEach { msg ->
+                    byWaId[msg.messageId] = msg
+                }
+                existingList.forEach { msg ->
+                    msg.whatsappMessageId?.let { byWaId[it] = msg }
+                }
 
+                val matchedLocalKeys = HashSet<String>()
                 val toInsert = mutableListOf<ChatMessageEntity>()
                 var newIncomingCount = 0
 
                 for (dbMsg in res.data) {
+                    val dbTrim = dbMsg.text.trim()
                     val matched = byKey[dbMsg.messageKey]
                         ?: byWaId[dbMsg.messageId]
-                        ?: if (dbMsg.text.isNotBlank()) {
-                            existingList.firstOrNull { ex ->
-                                ex.fromMe == dbMsg.fromMe &&
-                                    ex.text == dbMsg.text &&
-                                    abs(ex.timestamp - dbMsg.timestamp) < if (dbMsg.fromMe) 35_000L else 60_000L
-                            }
+                        ?: if (dbTrim.isNotBlank()) {
+                            val windowMs = if (dbMsg.fromMe) 120_000L else 60_000L
+                            existingList.filter { ex ->
+                                ex.messageKey !in matchedLocalKeys &&
+                                    ex.fromMe == dbMsg.fromMe &&
+                                    ex.text.trim() == dbTrim &&
+                                    abs(ex.timestamp - dbMsg.timestamp) < windowMs
+                            }.minByOrNull { abs(it.timestamp - dbMsg.timestamp) }
                         } else {
                             null
                         }
 
                     if (matched != null) {
+                        matchedLocalKeys.add(matched.messageKey)
                         if (dbMsg.fromMe && (statusRank(dbMsg.deliveryStatus) > statusRank(matched.deliveryStatus) || matched.whatsappMessageId == null)) {
                             val best = if (statusRank(dbMsg.deliveryStatus) >= statusRank(matched.deliveryStatus)) {
                                 dbMsg.deliveryStatus

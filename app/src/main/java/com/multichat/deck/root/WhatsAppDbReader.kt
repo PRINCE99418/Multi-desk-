@@ -461,6 +461,51 @@ class WhatsAppDbReader(private val context: Context) {
         val sizeExpr = if ("file_size" in mediaCols) "mm.file_size" else "NULL"
         val captionCol = if ("media_caption" in mCols) "m.media_caption" else "NULL"
 
+        // Modern WhatsApp (2.23–2.26+) stores delivery/read/played receipts in receipt_user and receipt_device
+        val ruCols = if ("receipt_user" in tables) getColumns(db, "receipt_user") else emptySet()
+        val ruHasRowId = "message_row_id" in ruCols
+        val ruReceiptCol = if (ruHasRowId) {
+            listOf("receipt_timestamp", "receipt_device_timestamp").firstOrNull { it in ruCols }
+        } else null
+        val ruReadCol = if (ruHasRowId) {
+            listOf("read_timestamp", "read_device_timestamp").firstOrNull { it in ruCols }
+        } else null
+        val ruPlayedCol = if (ruHasRowId) {
+            listOf("played_timestamp", "played_device_timestamp").firstOrNull { it in ruCols }
+        } else null
+
+        val rdCols = if ("receipt_device" in tables) getColumns(db, "receipt_device") else emptySet()
+        val rdHasRowId = "message_row_id" in rdCols
+        val rdReceiptCol = if (rdHasRowId) {
+            listOf("receipt_device_timestamp", "receipt_timestamp").firstOrNull { it in rdCols }
+        } else null
+
+        val ruReceiptExpr = if (ruReceiptCol != null) {
+            "COALESCE((SELECT MAX(ru.$ruReceiptCol) FROM receipt_user ru WHERE ru.message_row_id = m._id), 0)"
+        } else "0"
+        val ruReadExpr = if (ruReadCol != null) {
+            "COALESCE((SELECT MAX(ru.$ruReadCol) FROM receipt_user ru WHERE ru.message_row_id = m._id), 0)"
+        } else "0"
+        val ruPlayedExpr = if (ruPlayedCol != null) {
+            "COALESCE((SELECT MAX(ru.$ruPlayedCol) FROM receipt_user ru WHERE ru.message_row_id = m._id), 0)"
+        } else "0"
+        val rdReceiptExpr = if (rdReceiptCol != null) {
+            "COALESCE((SELECT MAX(rd.$rdReceiptCol) FROM receipt_device rd WHERE rd.message_row_id = m._id), 0)"
+        } else "0"
+
+        // Resolve matching chat._id rows including :device suffix and jid_map (@lid <-> @s.whatsapp.net)
+        val matchedChatRowIds = resolveMatchingModernChatIds(db, chatJid, jidExpr, tables)
+        val whereClause: String
+        val queryArgs: Array<String>
+        if (matchedChatRowIds.isNotEmpty()) {
+            val placeholders = matchedChatRowIds.joinToString(",") { "?" }
+            whereClause = "WHERE m.chat_row_id IN ($placeholders)"
+            queryArgs = (matchedChatRowIds.map { it.toString() } + limit.toString()).toTypedArray()
+        } else {
+            whereClause = "WHERE $jidExpr = ?"
+            queryArgs = arrayOf(chatJid, limit.toString())
+        }
+
         val sql = """
             SELECT $keyIdCol,
                    $fromMeCol,
@@ -470,20 +515,24 @@ class WhatsAppDbReader(private val context: Context) {
                    $senderExpr,
                    $captionCol,
                    $sizeExpr,
-                   $statusCol
+                   $statusCol,
+                   $ruReceiptExpr,
+                   $ruReadExpr,
+                   $ruPlayedExpr,
+                   $rdReceiptExpr
             FROM message m
             JOIN chat c ON m.chat_row_id = c._id
             JOIN jid j ON c.jid_row_id = j._id
             $senderJoin
             $mediaJoin
-            WHERE $jidExpr = ?
+            $whereClause
             ORDER BY $tsCol DESC
             LIMIT ?
         """.trimIndent()
 
         val list = mutableListOf<ChatMessageEntity>()
         val chatKey = buildChatKey(pkg, chatJid)
-        db.rawQuery(sql, arrayOf(chatJid, limit.toString())).use { c ->
+        db.rawQuery(sql, queryArgs).use { c ->
             while (c.moveToNext()) {
                 val msgId = c.getString(0) ?: continue
                 val fromMe = c.getInt(1) == 1
@@ -495,6 +544,10 @@ class WhatsAppDbReader(private val context: Context) {
                 val caption = c.getString(6)?.takeIf { it.isNotBlank() }
                 val sizeBytes = if (!c.isNull(7)) c.getLong(7) else null
                 val waStatus = if (!c.isNull(8)) c.getInt(8) else 4
+                val ruReceiptTs = if (!c.isNull(9)) c.getLong(9) else 0L
+                val ruReadTs = if (!c.isNull(10)) c.getLong(10) else 0L
+                val ruPlayedTs = if (!c.isNull(11)) c.getLong(11) else 0L
+                val rdReceiptTs = if (!c.isNull(12)) c.getLong(12) else 0L
                 val mappedType = mapWaTypeCode(waType)
                 val isDeleted = waType == 15
                 list.add(
@@ -512,14 +565,98 @@ class WhatsAppDbReader(private val context: Context) {
                         mediaSizeBytes = sizeBytes,
                         timestamp = ts,
                         fromMe = fromMe,
-                        deliveryStatus = mapWaStatusCode(waStatus, fromMe),
+                        deliveryStatus = resolveModernDeliveryStatus(
+                            fromMe = fromMe,
+                            waStatus = waStatus,
+                            receiptUserTs = ruReceiptTs,
+                            readUserTs = ruReadTs,
+                            playedUserTs = ruPlayedTs,
+                            receiptDeviceTs = rdReceiptTs
+                        ),
                         isDeleted = isDeleted,
                         whatsappMessageId = msgId
                     )
                 )
             }
         }
-        return DbReadResult.Success(list.sortedBy { it.timestamp }, "modern(message)")
+        return DbReadResult.Success(list.sortedBy { it.timestamp }, "modern(message+receipts)")
+    }
+
+    private fun resolveMatchingModernChatIds(
+        db: SQLiteDatabase,
+        chatJid: String,
+        jidExpr: String,
+        tables: Set<String>
+    ): List<Long> {
+        val deviceSuffixRegex = Regex(":[0-9]+@")
+        val canonical = deviceSuffixRegex.replace(chatJid, "@")
+        val baseUser = canonical.substringBefore("@")
+        val server = canonical.substringAfter("@", "")
+        val jidIds = LinkedHashSet<Long>()
+
+        runCatching {
+            val likePattern = if (baseUser.isNotBlank() && server.isNotBlank()) "$baseUser:%@$server" else chatJid
+            db.rawQuery(
+                "SELECT j._id FROM jid j WHERE $jidExpr = ? OR $jidExpr = ? OR $jidExpr LIKE ?",
+                arrayOf(chatJid, canonical, likePattern)
+            ).use { c ->
+                while (c.moveToNext()) {
+                    jidIds.add(c.getLong(0))
+                }
+            }
+
+            if (jidIds.isNotEmpty() && "jid_map" in tables) {
+                val idPlaceholders = jidIds.joinToString(",") { "?" }
+                val idArgs = jidIds.map { it.toString() }.toTypedArray()
+                val linked = mutableListOf<Long>()
+                db.rawQuery(
+                    "SELECT lid_row_id, jid_row_id FROM jid_map WHERE lid_row_id IN ($idPlaceholders) OR jid_row_id IN ($idPlaceholders)",
+                    idArgs + idArgs
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        if (!c.isNull(0)) linked.add(c.getLong(0))
+                        if (!c.isNull(1)) linked.add(c.getLong(1))
+                    }
+                }
+                jidIds.addAll(linked)
+            }
+        }
+
+        if (jidIds.isEmpty()) return emptyList()
+        val chatRowIds = LinkedHashSet<Long>()
+        runCatching {
+            val placeholders = jidIds.joinToString(",") { "?" }
+            db.rawQuery(
+                "SELECT _id FROM chat WHERE jid_row_id IN ($placeholders)",
+                jidIds.map { it.toString() }.toTypedArray()
+            ).use { c ->
+                while (c.moveToNext()) {
+                    chatRowIds.add(c.getLong(0))
+                }
+            }
+        }
+        return chatRowIds.toList()
+    }
+
+    private fun resolveModernDeliveryStatus(
+        fromMe: Boolean,
+        waStatus: Int,
+        receiptUserTs: Long,
+        readUserTs: Long,
+        playedUserTs: Long,
+        receiptDeviceTs: Long
+    ): String {
+        if (!fromMe) return "NONE"
+        if (readUserTs > 0L || playedUserTs > 0L || waStatus in setOf(8, 13, 17)) {
+            return "READ"
+        }
+        if (receiptUserTs > 0L || receiptDeviceTs > 0L || waStatus == 5) {
+            return "DELIVERED"
+        }
+        return when (waStatus) {
+            0 -> "SENDING"
+            else -> "SENT"
+        }
     }
 
     private fun readLegacyMessages(

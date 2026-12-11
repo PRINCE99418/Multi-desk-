@@ -205,4 +205,54 @@ class WhatsAppDbReaderTest {
 
         tempDir.deleteRecursively()
     }
+
+    @Test
+    fun `modern whatsapp 2_26 receipt_user and receipt_device tables drive delivered and blue read ticks`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val tempDir = File(context.cacheDir, "test_wa226_receipts_${System.nanoTime()}").apply { mkdirs() }
+        val msgstoreFile = File(tempDir, "msgstore.db")
+
+        SQLiteDatabase.openOrCreateDatabase(msgstoreFile, null).use { db ->
+            db.execSQL("CREATE TABLE jid (_id INTEGER PRIMARY KEY, raw_string TEXT, user TEXT, server TEXT)")
+            db.execSQL("CREATE TABLE jid_map (lid_row_id INTEGER, jid_row_id INTEGER)")
+            db.execSQL("CREATE TABLE chat (_id INTEGER PRIMARY KEY, jid_row_id INTEGER, subject TEXT, sort_timestamp INTEGER, last_message_row_id INTEGER)")
+            db.execSQL("CREATE TABLE message (_id INTEGER PRIMARY KEY, key_id TEXT, chat_row_id INTEGER, sender_jid_row_id INTEGER, from_me INTEGER, timestamp INTEGER, text_data TEXT, message_type INTEGER, media_caption TEXT, status INTEGER)")
+            db.execSQL("CREATE TABLE receipt_user (_id INTEGER PRIMARY KEY, message_row_id INTEGER, receipt_timestamp INTEGER, read_timestamp INTEGER, played_timestamp INTEGER)")
+            db.execSQL("CREATE TABLE receipt_device (_id INTEGER PRIMARY KEY, message_row_id INTEGER, receipt_device_timestamp INTEGER)")
+
+            // Chat stored under :0 device suffix + linked @lid
+            db.execSQL("INSERT INTO jid VALUES (1, '923001112233:0@s.whatsapp.net', '923001112233', 's.whatsapp.net')")
+            db.execSQL("INSERT INTO jid VALUES (2, '555666777888@lid', '555666777888', 'lid')")
+            db.execSQL("INSERT INTO jid_map VALUES (2, 1)")
+            db.execSQL("INSERT INTO chat VALUES (10, 1, NULL, 1733875400000, 104)")
+
+            // All four messages keep message.status = 4 (SENT), like WhatsApp 2.26
+            db.execSQL("INSERT INTO message VALUES (101, 'M_SENT', 10, NULL, 1, 1733875100000, 'Single tick', 0, NULL, 4)")
+            db.execSQL("INSERT INTO message VALUES (102, 'M_DEV_DELIV', 10, NULL, 1, 1733875200000, 'Double grey via receipt_device', 0, NULL, 4)")
+            db.execSQL("INSERT INTO message VALUES (103, 'M_USR_DELIV', 10, NULL, 1, 1733875300000, 'Double grey via receipt_user', 0, NULL, 4)")
+            db.execSQL("INSERT INTO message VALUES (104, 'M_USR_READ', 10, NULL, 1, 1733875400000, 'Double blue via receipt_user', 0, NULL, 4)")
+
+            db.execSQL("INSERT INTO receipt_device VALUES (1, 102, 1733875205000)")
+            db.execSQL("INSERT INTO receipt_user VALUES (1, 103, 1733875305000, 0, 0)")
+            db.execSQL("INSERT INTO receipt_user VALUES (2, 104, 1733875405000, 1733875410000, 0)")
+        }
+
+        val reader = WhatsAppDbReader(context)
+        // Query using canonical JID without :0 suffix
+        val msgsRes = reader.readMessagesFromMsgstoreCopy(
+            msgstoreFile,
+            "com.whatsapp",
+            "923001112233@s.whatsapp.net",
+            emptyMap()
+        )
+        assertTrue(msgsRes is DbReadResult.Success)
+        val msgs = (msgsRes as DbReadResult.Success).data
+        assertEquals(4, msgs.size)
+        assertEquals("SENT", msgs[0].deliveryStatus)
+        assertEquals("DELIVERED", msgs[1].deliveryStatus)
+        assertEquals("DELIVERED", msgs[2].deliveryStatus)
+        assertEquals("READ", msgs[3].deliveryStatus)
+
+        tempDir.deleteRecursively()
+    }
 }

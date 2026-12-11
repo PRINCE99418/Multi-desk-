@@ -24,6 +24,8 @@ import java.util.concurrent.ConcurrentHashMap
 data class FallbackReplyTarget(
     val pkg: String,
     val title: String,
+    val normalizedTitle: String,
+    val digits: String,
     val action: Notification.Action,
     val remoteInput: RemoteInput,
     val updatedAtMs: Long
@@ -34,19 +36,90 @@ object NotificationReplyBridge {
     val listenerConnected: StateFlow<Boolean> = _listenerConnected.asStateFlow()
 
     private val targets = ConcurrentHashMap<String, FallbackReplyTarget>()
+    private val countSuffixRegex = Regex("\\s*\\(\\d+\\s+[^)]*\\)\\s*$")
+    private val bidiRegex = Regex("[\\u200E\\u200F\\u202A-\\u202E\\u2066-\\u2069]")
 
     fun setConnected(connected: Boolean) {
         _listenerConnected.value = connected
     }
 
-    fun registerTarget(pkg: String, title: String, action: Notification.Action, remoteInput: RemoteInput) {
-        val key = "${pkg}:${title.trim().lowercase()}"
-        targets[key] = FallbackReplyTarget(pkg, title, action, remoteInput, System.currentTimeMillis())
+    internal fun normalizeTitle(raw: String): String {
+        return bidiRegex.replace(raw, "")
+            .replace(countSuffixRegex, "")
+            .trim()
+            .replace(Regex("\\s+"), " ")
+            .lowercase()
     }
 
-    fun sendViaRemoteInput(context: Context, pkg: String, displayName: String, text: String): Boolean {
-        val key = "${pkg}:${displayName.trim().lowercase()}"
-        val target = targets[key] ?: return false
+    internal fun extractDigits(raw: String): String {
+        return raw.substringBefore("@").substringBefore(":").filter { it.isDigit() }
+    }
+
+    fun registerTarget(pkg: String, title: String, action: Notification.Action, remoteInput: RemoteInput) {
+        val norm = normalizeTitle(title)
+        if (norm.isBlank()) return
+        val now = System.currentTimeMillis()
+        val key = "${pkg}:${norm}"
+        targets[key] = FallbackReplyTarget(
+            pkg = pkg,
+            title = title,
+            normalizedTitle = norm,
+            digits = extractDigits(title),
+            action = action,
+            remoteInput = remoteInput,
+            updatedAtMs = now
+        )
+        if (targets.size > 150) {
+            targets.entries.removeIf { (now - it.value.updatedAtMs) > 24L * 60 * 60 * 1000 }
+        }
+    }
+
+    internal fun findBestTarget(pkg: String, chatJid: String, displayName: String): FallbackReplyTarget? {
+        val pkgTargets = targets.values
+            .filter { it.pkg == pkg }
+            .sortedByDescending { it.updatedAtMs }
+        if (pkgTargets.isEmpty()) return null
+
+        val normName = normalizeTitle(displayName)
+        if (normName.isNotEmpty()) {
+            pkgTargets.firstOrNull { it.normalizedTitle == normName }?.let { return it }
+        }
+
+        val jidDigits = extractDigits(chatJid)
+        val nameDigits = extractDigits(displayName)
+        val phoneCandidates = listOf(jidDigits, nameDigits).filter { it.length >= 7 }
+        if (phoneCandidates.isNotEmpty()) {
+            pkgTargets.firstOrNull { target ->
+                val td = target.digits
+                td.length >= 7 && phoneCandidates.any { cand ->
+                    td == cand ||
+                        (td.length >= 10 && cand.length >= 10 && td.takeLast(10) == cand.takeLast(10)) ||
+                        td.endsWith(cand) || cand.endsWith(td)
+                }
+            }?.let { return it }
+        }
+
+        if (normName.length >= 3) {
+            pkgTargets.firstOrNull { target ->
+                target.normalizedTitle.length >= 3 &&
+                    (target.normalizedTitle.contains(normName) || normName.contains(target.normalizedTitle))
+            }?.let { return it }
+        }
+        return null
+    }
+
+    internal fun clearTargetsForTest() {
+        targets.clear()
+    }
+
+    fun sendViaRemoteInput(
+        context: Context,
+        pkg: String,
+        chatJid: String = "",
+        displayName: String,
+        text: String
+    ): Boolean {
+        val target = findBestTarget(pkg, chatJid, displayName) ?: return false
         return runCatching {
             val intent = Intent()
             val bundle = Bundle().apply {
@@ -67,11 +140,40 @@ class MultiChatNotificationListener : NotificationListenerService() {
     override fun onListenerConnected() {
         super.onListenerConnected()
         NotificationReplyBridge.setConnected(true)
+        // Seed existing active WhatsApp notifications so RemoteInput fallback works immediately
+        runCatching {
+            activeNotifications?.forEach { sbn ->
+                registerNotificationReplyActions(sbn)
+            }
+        }
     }
 
     override fun onListenerDisconnected() {
         super.onListenerDisconnected()
         NotificationReplyBridge.setConnected(false)
+    }
+
+    private fun registerNotificationReplyActions(sbn: StatusBarNotification?) {
+        val notification = sbn?.notification ?: return
+        val pkg = sbn.packageName ?: return
+        if (!WhatsAppPackages.isSupported(pkg)) return
+        if ((notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
+        if ((notification.flags and Notification.FLAG_ONGOING_EVENT) != 0) return
+
+        val extras = notification.extras ?: return
+        val convTitle = extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)?.toString()
+        val extraTitle = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()
+        val titles = listOfNotNull(convTitle, extraTitle).filter { it.isNotBlank() }.distinct()
+        if (titles.isEmpty()) return
+
+        notification.actions?.forEach { action ->
+            val remoteInput = action.remoteInputs?.firstOrNull()
+            if (remoteInput != null) {
+                titles.forEach { t ->
+                    NotificationReplyBridge.registerTarget(pkg, t, action, remoteInput)
+                }
+            }
+        }
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
@@ -89,13 +191,8 @@ class MultiChatNotificationListener : NotificationListenerService() {
             ?: return
         val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() ?: ""
 
-        // Capture RemoteInput action for fallback reply without quote
-        notification.actions?.forEach { action ->
-            val remoteInput = action.remoteInputs?.firstOrNull()
-            if (remoteInput != null) {
-                NotificationReplyBridge.registerTarget(pkg, title, action, remoteInput)
-            }
-        }
+        // Capture RemoteInput action under both conversation title & notification title
+        registerNotificationReplyActions(sbn)
 
         // Only skip notification body when Xposed module is actively heartbeating (not stale from a killed session)
         val pkgStatus = com.multichat.deck.bridge.BridgeStatusStore.statuses.value[pkg]

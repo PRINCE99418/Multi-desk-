@@ -152,7 +152,7 @@ class DeckViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             while (isActive) {
                 runCatching { repo.syncAllDeckChatsFromDb() }
-                delay(6_000L)
+                delay(3_500L)
             }
         }
     }

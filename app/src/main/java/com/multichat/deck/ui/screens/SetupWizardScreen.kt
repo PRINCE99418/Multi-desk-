@@ -304,16 +304,30 @@ fun SetupWizardScreen(
                             )
                         }
                         Spacer(Modifier.width(8.dp))
-                        if (row.ok) {
-                            OutlinedButton(onClick = row.onFix) {
-                                Text("Recheck")
+                        Column(
+                            horizontalAlignment = Alignment.End,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            if (row.ok) {
+                                OutlinedButton(onClick = row.onFix) {
+                                    Text("Recheck")
+                                }
+                            } else {
+                                Button(
+                                    onClick = row.onFix,
+                                    modifier = Modifier.testTag("wizard_fix_${row.id}")
+                                ) {
+                                    Text(row.fixLabel)
+                                }
                             }
-                        } else {
-                            Button(
-                                onClick = row.onFix,
-                                modifier = Modifier.testTag("wizard_fix_${row.id}")
-                            ) {
-                                Text(row.fixLabel)
+                            if (row.id == "module_active" && state.rootGranted && (state.waInfo.installed || state.w4bInfo.installed)) {
+                                OutlinedButton(
+                                    onClick = { viewModel.restartWhatsAppBridge() },
+                                    enabled = !state.restartingBridge,
+                                    modifier = Modifier.testTag("wizard_restart_wa")
+                                ) {
+                                    Text(if (state.restartingBridge) "Restarting..." else "Restart WA")
+                                }
                             }
                         }
                     }
