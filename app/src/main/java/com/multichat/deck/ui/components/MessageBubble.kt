@@ -26,6 +26,7 @@ import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Image
@@ -37,6 +38,7 @@ import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.StickyNote2
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -82,7 +84,8 @@ fun MessageBubble(
     hapticsEnabled: Boolean,
     onSwipeTag: (ChatMessageEntity) -> Unit,
     onOpenInWhatsApp: () -> Unit,
-    onRetrySend: (ChatMessageEntity) -> Unit
+    onRetrySend: (ChatMessageEntity) -> Unit,
+    onDeleteFailed: (ChatMessageEntity) -> Unit = {}
 ) {
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
@@ -331,7 +334,7 @@ fun MessageBubble(
             if (status == DeliveryStatus.FAILED) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                     modifier = Modifier.padding(top = 4.dp)
                 ) {
                     Icon(
@@ -355,6 +358,19 @@ fun MessageBubble(
                         Icon(Icons.Default.Refresh, contentDescription = "Retry", modifier = Modifier.size(14.dp))
                         Spacer(Modifier.width(3.dp))
                         Text("Retry", style = MaterialTheme.typography.labelSmall)
+                    }
+                    IconButton(
+                        onClick = { onDeleteFailed(message) },
+                        modifier = Modifier
+                            .size(26.dp)
+                            .testTag("delete_failed_${message.messageId}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Dismiss failed message",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(14.dp)
+                        )
                     }
                 }
             }

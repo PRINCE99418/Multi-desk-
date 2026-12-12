@@ -143,16 +143,22 @@ class DeckViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             BridgeEventBus.events.collect { /* Room Flow auto-updates UI on commit */ }
         }
+        viewModelScope.launch(Dispatchers.IO) {
+            BridgeEventBus.syncTriggers.collect {
+                delay(180L)
+                runCatching { repo.syncAllDeckChatsFromDb() }
+            }
+        }
         viewModelScope.launch {
             settingsRepo.settingsFlow.collect { s ->
                 syncFloatingBubbleService(s.floatingBubbleEnabled)
             }
         }
-        // Keep deck chats and blue/double ticks synced via read-only DB snapshots even when WhatsApp is closed
+        // Keep deck chats and blue/double ticks synced via in-process Binder DB reader even when WhatsApp is closed
         viewModelScope.launch(Dispatchers.IO) {
             while (isActive) {
                 runCatching { repo.syncAllDeckChatsFromDb() }
-                delay(3_500L)
+                delay(2_500L)
             }
         }
     }
@@ -340,6 +346,10 @@ class DeckViewModel(application: Application) : AndroidViewModel(application) {
 
     fun retryFailedMessage(chat: DeckChatEntity, msg: ChatMessageEntity) {
         viewModelScope.launch { repo.retryFailedMessage(chat, msg) }
+    }
+
+    fun deleteFailedMessage(msg: ChatMessageEntity) {
+        viewModelScope.launch { repo.deleteFailedMessage(msg.messageKey) }
     }
 
     fun removeChat(chat: DeckChatEntity, deleteHistory: Boolean) {

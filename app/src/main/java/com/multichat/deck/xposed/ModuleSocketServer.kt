@@ -32,7 +32,8 @@ class ModuleSocketServer(
     private val eventQueue: ModuleEventQueue,
     private val liveInstances: ConcurrentHashMap<String, WeakReference<Any>> = ConcurrentHashMap(),
     private val recentFMessages: MutableMap<String, WeakReference<Any>> = ConcurrentHashMap(),
-    private val capturedSendTemplates: ConcurrentHashMap<String, Array<Any?>> = ConcurrentHashMap()
+    private val capturedSendTemplates: ConcurrentHashMap<String, Array<Any?>> = ConcurrentHashMap(),
+    private val liveJidClasses: ConcurrentHashMap<String, Class<*>> = ConcurrentHashMap()
 ) {
     private val started = AtomicBoolean(false)
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -216,8 +217,14 @@ class ModuleSocketServer(
 
         mainHandler.post {
             val jidObj = buildJidObject(cmd.chatJid)
+            if (jidObj == null) {
+                outcome = SendResponse(ok = false, error = "jid_parse_failed:${cmd.chatJid}")
+                latch.countDown()
+                return@post
+            }
+
             val quotedObj = if (!cmd.quotedMessageId.isNullOrBlank()) buildQuotedFMessage(cmd) else null
-            var lastError = "send_failed"
+            val errors = mutableListOf<String>()
             var succeeded: SendResponse? = null
 
             for (targetHook in orderedCandidates) {
@@ -233,7 +240,7 @@ class ModuleSocketServer(
                     if (!isStatic && instance == null) {
                         return@runCatching SendResponse(
                             ok = false,
-                            error = "instance_not_ready:${targetHook.shortLabel()} (send 1 message in WhatsApp once to initialize)"
+                            error = "instance_not_ready:${targetHook.shortLabel()}"
                         )
                     }
                     val templateKey = "${targetHook.className}#${targetHook.methodName}#${method.parameterTypes.size}"
@@ -254,15 +261,18 @@ class ModuleSocketServer(
                     succeeded = attempt
                     break
                 } else {
-                    lastError = attempt.error ?: lastError
+                    errors.add(attempt.error ?: "failed")
                 }
             }
 
-            outcome = succeeded ?: SendResponse(ok = false, error = lastError)
+            outcome = succeeded ?: SendResponse(
+                ok = false,
+                error = errors.firstOrNull() ?: "send_failed"
+            )
             latch.countDown()
         }
 
-        latch.await(4000, TimeUnit.MILLISECONDS)
+        latch.await(4500, TimeUnit.MILLISECONDS)
         return outcome
     }
 
@@ -305,15 +315,31 @@ class ModuleSocketServer(
 
     private fun buildJidObject(rawJid: String): Any? {
         val cleanJid = Regex(":[0-9]+@").replace(rawJid, "@")
-        // WhatsApp 2.25–2.26 moved JID classes to com.whatsapp.infra.core.jid.*
-        val candidateClasses = when {
-            cleanJid.endsWith("@g.us") -> listOf(
+        val suffixKey = when {
+            cleanJid.endsWith("@g.us") -> "@g.us"
+            cleanJid.endsWith("@lid") -> "@lid"
+            else -> "@s.whatsapp.net"
+        }
+
+        // 1. Try live-captured runtime JID class first (works even if Meta renames packages)
+        val liveClasses = buildList<Class<*>> {
+            liveJidClasses[suffixKey]?.let { add(it) }
+            liveJidClasses["base"]?.let { add(it) }
+            liveJidClasses.values.forEach { add(it) }
+        }.distinct()
+        for (cls in liveClasses) {
+            tryCreateJidFromClass(cls, cleanJid)?.let { return it }
+        }
+
+        // 2. Try known WhatsApp 2.25–2.26 (com.whatsapp.infra.core.jid.*) and legacy (com.whatsapp.jid.*) classes
+        val candidateClassNames = when (suffixKey) {
+            "@g.us" -> listOf(
                 "com.whatsapp.infra.core.jid.GroupJid",
                 "com.whatsapp.infra.core.jid.Jid",
                 "com.whatsapp.jid.GroupJid",
                 "com.whatsapp.jid.Jid"
             )
-            cleanJid.endsWith("@lid") -> listOf(
+            "@lid" -> listOf(
                 "com.whatsapp.infra.core.jid.LidUserJid",
                 "com.whatsapp.infra.core.jid.UserJid",
                 "com.whatsapp.infra.core.jid.Jid",
@@ -330,70 +356,88 @@ class ModuleSocketServer(
                 "com.whatsapp.jid.Jid"
             )
         }
-        for (className in candidateClasses) {
-            val parsed = runCatching {
-                val cls = XposedHelpers.findClassIfExists(className, classLoader) ?: return@runCatching null
-                // 1. Static Java/JvmStatic factory method taking (String) -> *Jid
-                val staticFactory = (cls.methods + cls.declaredMethods).firstOrNull { m ->
-                    Modifier.isStatic(m.modifiers) &&
+        for (className in candidateClassNames) {
+            val cls = XposedHelpers.findClassIfExists(className, classLoader) ?: continue
+            tryCreateJidFromClass(cls, cleanJid)?.let { return it }
+        }
+        return null
+    }
+
+    private fun tryCreateJidFromClass(cls: Class<*>, cleanJid: String): Any? = runCatching {
+        // A. Static Java/JvmStatic factory method taking (String) -> *Jid
+        val staticFactories = (cls.methods + cls.declaredMethods)
+            .distinct()
+            .filter { m ->
+                Modifier.isStatic(m.modifiers) &&
+                    m.parameterTypes.size == 1 &&
+                    m.parameterTypes[0] == String::class.java &&
+                    m.returnType != Void.TYPE &&
+                    m.returnType != String::class.java &&
+                    m.returnType.name.contains("Jid", ignoreCase = true)
+            }
+        for (m in staticFactories) {
+            val created = runCatching {
+                m.isAccessible = true
+                m.invoke(null, cleanJid)
+            }.getOrNull()
+            if (created != null) return@runCatching created
+        }
+
+        // B. Kotlin Companion object factory method taking (String) -> *Jid (WhatsApp 2.26 Kotlin migration)
+        val companionFields = cls.declaredFields.filter {
+            Modifier.isStatic(it.modifiers) &&
+                (it.name.equals("Companion", ignoreCase = true) || it.type.name.endsWith("\$Companion"))
+        }
+        for (cf in companionFields) {
+            val companionObj = runCatching {
+                cf.isAccessible = true
+                cf.get(null)
+            }.getOrNull() ?: continue
+            val compMethods = (companionObj.javaClass.methods + companionObj.javaClass.declaredMethods)
+                .distinct()
+                .filter { m ->
+                    !Modifier.isStatic(m.modifiers) &&
                         m.parameterTypes.size == 1 &&
                         m.parameterTypes[0] == String::class.java &&
                         m.returnType != Void.TYPE &&
                         m.returnType != String::class.java &&
                         m.returnType.name.contains("Jid", ignoreCase = true)
                 }
-                if (staticFactory != null) {
-                    staticFactory.isAccessible = true
-                    staticFactory.invoke(null, cleanJid)?.let { return@runCatching it }
-                }
-
-                // 2. Kotlin Companion object factory method taking (String) -> *Jid (WhatsApp 2.26 Kotlin migration)
-                val companionField = cls.declaredFields.firstOrNull {
-                    Modifier.isStatic(it.modifiers) &&
-                        (it.name.equals("Companion", ignoreCase = true) || it.type.name.endsWith("\$Companion"))
-                }
-                if (companionField != null) {
-                    companionField.isAccessible = true
-                    val companionObj = companionField.get(null)
-                    if (companionObj != null) {
-                        val compMethod = (companionObj.javaClass.methods + companionObj.javaClass.declaredMethods)
-                            .firstOrNull { m ->
-                                !Modifier.isStatic(m.modifiers) &&
-                                    m.parameterTypes.size == 1 &&
-                                    m.parameterTypes[0] == String::class.java &&
-                                    m.returnType != Void.TYPE &&
-                                    m.returnType != String::class.java &&
-                                    m.returnType.name.contains("Jid", ignoreCase = true)
-                            }
-                        if (compMethod != null) {
-                            compMethod.isAccessible = true
-                            compMethod.invoke(companionObj, cleanJid)?.let { return@runCatching it }
-                        }
-                    }
-                }
-                null
-            }.getOrNull()
-            if (parsed != null) return parsed
+            for (m in compMethods) {
+                val created = runCatching {
+                    m.isAccessible = true
+                    m.invoke(companionObj, cleanJid)
+                }.getOrNull()
+                if (created != null) return@runCatching created
+            }
         }
-        return cleanJid
-    }
+
+        // C. Direct (String) constructor (e.g., PhoneUserJid(userString))
+        val userPart = cleanJid.substringBefore("@")
+        val strCtor = cls.declaredConstructors.firstOrNull { c ->
+            c.parameterTypes.size == 1 && c.parameterTypes[0] == String::class.java
+        }
+        if (strCtor != null && !Modifier.isAbstract(cls.modifiers)) {
+            strCtor.isAccessible = true
+            runCatching { strCtor.newInstance(userPart) }.getOrNull()?.let { obj ->
+                if (obj.toString().contains("@")) return@runCatching obj
+            }
+            runCatching { strCtor.newInstance(cleanJid) }.getOrNull()?.let { obj ->
+                if (obj.toString().contains("@")) return@runCatching obj
+            }
+        }
+        null
+    }.getOrNull()
 
     private fun buildQuotedFMessage(cmd: SendCommand): Any? {
         val quotedId = cmd.quotedMessageId ?: return null
         recentFMessages[quotedId]?.get()?.let { return it }
-        return runCatching {
-            val keyCls = XposedHelpers.findClassIfExists("X.1JB", classLoader)
-            if (keyCls != null) {
-                XposedHelpers.newInstance(keyCls, buildJidObject(cmd.chatJid), quotedId, cmd.quotedFromMe)
-            } else {
-                null
-            }
-        }.getOrNull()
+        return null
     }
 
     private fun buildSendArgs(
         paramTypes: Array<Class<*>>,
-        jidObj: Any?,
+        jidObj: Any,
         text: String,
         quotedObj: Any?,
         template: Array<Any?>? = null
@@ -417,13 +461,13 @@ class ModuleSocketServer(
                 p == java.util.List::class.java || p == java.util.Collection::class.java -> {
                     if (!usedListForJid) {
                         usedListForJid = true
-                        if (jidObj != null) arrayListOf(jidObj) else arrayListOf<Any>()
+                        arrayListOf(jidObj)
                     } else {
                         arrayListOf<Any>()
                     }
                 }
                 p == java.util.Set::class.java -> {
-                    if (!usedListForJid && jidObj != null) {
+                    if (!usedListForJid) {
                         usedListForJid = true
                         linkedSetOf(jidObj)
                     } else {
@@ -432,7 +476,7 @@ class ModuleSocketServer(
                 }
                 p == java.util.Map::class.java -> emptyMap<Any, Any>()
                 p.name.contains("Jid", ignoreCase = true) -> {
-                    if (jidObj != null && p.isInstance(jidObj)) jidObj else null
+                    if (p.isInstance(jidObj)) jidObj else null
                 }
                 quotedObj != null && !quoteBound && p.isInstance(quotedObj) -> {
                     quoteBound = true
@@ -451,34 +495,77 @@ class ModuleSocketServer(
     }
 
     private fun resolveInstanceOrNull(cls: Class<*>): Any? {
-        // 1. Live instance captured via constructor/method hook
+        // 1. Live instance captured via constructor/method/DirectReplyService hook
         liveInstances[cls.name]?.get()?.let { return it }
+
         // 2. Static singleton field on the class itself
         resolveSingletonOrNull(cls)?.let {
             liveInstances[cls.name] = WeakReference(it)
             return it
         }
-        // 3. Deep read-only scan of Application & Dagger/Hilt SingletonComponent graph (up to depth 4)
+
         val app = contextProvider() ?: return null
         return runCatching {
+            // 3. Collect WhatsApp Application + AppShellDelegate + Dagger SingletonComponent roots
+            val roots = collectDiRoots(app)
+
+            // 3a. Instant Dagger component 0-arg getter check: () -> cls
+            for (root in roots) {
+                if (cls.isInstance(root)) {
+                    liveInstances[cls.name] = WeakReference(root)
+                    return@runCatching root
+                }
+                findViaZeroArgGetter(root, cls)?.let {
+                    liveInstances[cls.name] = WeakReference(it)
+                    return@runCatching it
+                }
+            }
+
+            // 3b. Fast direct-type field scan & Dagger Provider/Lazy unwrap (up to 6,000 fields across depth 4)
             val queue = ArrayDeque<Pair<Any, Int>>()
             val visited = HashSet<Int>()
-            queue.add(app to 0)
-            visited.add(System.identityHashCode(app))
-            var inspected = 0
+            for (root in roots) {
+                if (visited.add(System.identityHashCode(root))) {
+                    queue.add(root to 0)
+                }
+            }
 
-            while (queue.isNotEmpty() && inspected < 750) {
+            var inspected = 0
+            while (queue.isNotEmpty() && inspected < 6000) {
                 val (current, depth) = queue.removeFirst()
                 if (cls.isInstance(current)) {
                     liveInstances[cls.name] = WeakReference(current)
                     return@runCatching current
                 }
                 if (depth >= 4) continue
+
                 var c: Class<*>? = current.javaClass
-                while (c != null && c != Any::class.java && inspected < 750) {
-                    for (field in c.declaredFields) {
-                        if (Modifier.isStatic(field.modifiers)) continue
-                        if (field.type.isPrimitive) continue
+                while (c != null && c != Any::class.java && inspected < 6000) {
+                    val fields = c.declaredFields
+                    // First pass: O(1) direct type check (no allocations, finds direct fields immediately)
+                    for (field in fields) {
+                        if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+                        inspected++
+                        if (cls.isAssignableFrom(field.type)) {
+                            val value = runCatching {
+                                field.isAccessible = true
+                                field.get(current)
+                            }.getOrNull()
+                            if (value != null && cls.isInstance(value)) {
+                                liveInstances[cls.name] = WeakReference(value)
+                                return@runCatching value
+                            }
+                        }
+                    }
+
+                    // Second pass: inspect Dagger Provider/Lazy wrappers & enqueue child DI graphs
+                    for (field in fields) {
+                        if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+                        if (inspected >= 6000) break
+                        val fTypeName = field.type.name
+                        if (fTypeName.startsWith("java.lang.") || fTypeName.startsWith("android.") || fTypeName.startsWith("androidx.")) {
+                            continue
+                        }
                         inspected++
                         val value = runCatching {
                             field.isAccessible = true
@@ -490,14 +577,13 @@ class ModuleSocketServer(
                             return@runCatching value
                         }
 
-                        // If field is a Dagger Provider<T> / Lazy<T> whose generic argument matches cls, call get() safely!
+                        // Check ParameterizedType Provider<cls> / Lazy<cls> -> safe get()
                         val gType = field.genericType
                         if (gType is ParameterizedType && gType.actualTypeArguments.any { it == cls }) {
                             val provided = runCatching {
-                                val getMethod = value.javaClass.methods.firstOrNull {
+                                value.javaClass.methods.firstOrNull {
                                     it.name == "get" && it.parameterTypes.isEmpty()
-                                }
-                                getMethod?.invoke(value)
+                                }?.invoke(value)
                             }.getOrNull()
                             if (provided != null && cls.isInstance(provided)) {
                                 liveInstances[cls.name] = WeakReference(provided)
@@ -505,10 +591,18 @@ class ModuleSocketServer(
                             }
                         }
 
+                        // Read-only inspect cached instance inside Dagger DoubleCheck / Provider / Lazy wrapper
+                        if (depth <= 1 && isLikelyDaggerProvider(value.javaClass)) {
+                            inspectCachedProviderField(value, cls)?.let { cached ->
+                                liveInstances[cls.name] = WeakReference(cached)
+                                return@runCatching cached
+                            }
+                        }
+
                         val id = System.identityHashCode(value)
                         if (depth < 3 && visited.add(id)) {
                             val name = value.javaClass.name
-                            if (!name.startsWith("java.") && !name.startsWith("android.") && !name.startsWith("androidx.")) {
+                            if (!name.startsWith("java.") && !name.startsWith("android.") && !name.startsWith("androidx.") && !name.startsWith("kotlin.")) {
                                 queue.add(value to (depth + 1))
                             }
                         }
@@ -519,6 +613,89 @@ class ModuleSocketServer(
             null
         }.getOrNull()
     }
+
+    private fun collectDiRoots(app: Context): List<Any> {
+        val roots = mutableListOf<Any>()
+        val seen = HashSet<Int>()
+        fun addRoot(obj: Any?) {
+            if (obj != null && seen.add(System.identityHashCode(obj))) {
+                roots.add(obj)
+            }
+        }
+        addRoot(app)
+        invokeGeneratedComponent(app)?.let { addRoot(it) }
+
+        // WhatsApp AppShell stores its AbstractAppShellDelegate & SingletonComponent in direct fields
+        var c: Class<*>? = app.javaClass
+        while (c != null && c != Any::class.java) {
+            for (field in c.declaredFields) {
+                if (field.type.isPrimitive) continue
+                val fName = field.type.name
+                if (fName.startsWith("java.") || fName.startsWith("android.") || fName.startsWith("androidx.")) continue
+                val v = runCatching {
+                    field.isAccessible = true
+                    field.get(if (Modifier.isStatic(field.modifiers)) null else app)
+                }.getOrNull() ?: continue
+                addRoot(v)
+                invokeGeneratedComponent(v)?.let { addRoot(it) }
+            }
+            c = c.superclass
+        }
+        return roots
+    }
+
+    private fun invokeGeneratedComponent(obj: Any): Any? = runCatching {
+        val method = (obj.javaClass.methods + obj.javaClass.declaredMethods)
+            .firstOrNull { it.name == "generatedComponent" && it.parameterTypes.isEmpty() }
+            ?: return@runCatching null
+        method.isAccessible = true
+        method.invoke(obj)
+    }.getOrNull()
+
+    private fun findViaZeroArgGetter(root: Any, targetCls: Class<*>): Any? = runCatching {
+        var c: Class<*>? = root.javaClass
+        while (c != null && c != Any::class.java) {
+            for (m in c.declaredMethods) {
+                if (Modifier.isStatic(m.modifiers)) continue
+                if (m.parameterTypes.isNotEmpty()) continue
+                val ret = m.returnType
+                if (ret == Void.TYPE || ret == Any::class.java || ret.isPrimitive) continue
+                if (ret == targetCls || targetCls.isAssignableFrom(ret)) {
+                    val result = runCatching {
+                        m.isAccessible = true
+                        m.invoke(root)
+                    }.getOrNull()
+                    if (result != null && targetCls.isInstance(result)) {
+                        return@runCatching result
+                    }
+                }
+            }
+            c = c.superclass
+        }
+        null
+    }.getOrNull()
+
+    private fun isLikelyDaggerProvider(cls: Class<*>): Boolean {
+        val name = cls.name
+        if (name.contains("DoubleCheck") || name.contains("Provider") || name.contains("Lazy")) return true
+        return cls.methods.any { it.name == "get" && it.parameterTypes.isEmpty() }
+    }
+
+    private fun inspectCachedProviderField(providerObj: Any, targetCls: Class<*>): Any? = runCatching {
+        var c: Class<*>? = providerObj.javaClass
+        while (c != null && c != Any::class.java) {
+            for (f in c.declaredFields) {
+                if (Modifier.isStatic(f.modifiers) || f.type.isPrimitive) continue
+                val v = runCatching {
+                    f.isAccessible = true
+                    f.get(providerObj)
+                }.getOrNull() ?: continue
+                if (targetCls.isInstance(v)) return@runCatching v
+            }
+            c = c.superclass
+        }
+        null
+    }.getOrNull()
 
     private fun resolveSingletonOrNull(cls: Class<*>): Any? {
         return runCatching {

@@ -18,6 +18,7 @@ data class PackageBridgeStatus(
     val dexkitCacheVersion: String = "none",
     val hooks: Map<String, String> = emptyMap(),
     val lastHeartbeatMs: Long = 0L,
+    val lastRealtimeMessageMs: Long = 0L,
     val lastError: String? = null
 )
 
@@ -25,8 +26,15 @@ object BridgeEventBus {
     private val _events = MutableSharedFlow<BridgeEvent>(extraBufferCapacity = 128)
     val events: SharedFlow<BridgeEvent> = _events.asSharedFlow()
 
+    private val _syncTriggers = MutableSharedFlow<String>(extraBufferCapacity = 32)
+    val syncTriggers: SharedFlow<String> = _syncTriggers.asSharedFlow()
+
     fun tryEmit(event: BridgeEvent) {
         _events.tryEmit(event)
+    }
+
+    fun requestImmediateSync(pkg: String) {
+        _syncTriggers.tryEmit(pkg)
     }
 }
 
@@ -89,6 +97,21 @@ object BridgeStatusStore {
             scopeDetected = true,
             processRunning = true,
             lastHeartbeatMs = System.currentTimeMillis(),
+            lastError = null
+        )
+        _statuses.value = current
+    }
+
+    fun markRealtimeMessage(pkg: String) {
+        val now = System.currentTimeMillis()
+        val current = _statuses.value.toMutableMap()
+        val prev = current[pkg] ?: PackageBridgeStatus(pkg)
+        current[pkg] = prev.copy(
+            moduleActive = true,
+            scopeDetected = true,
+            processRunning = true,
+            lastHeartbeatMs = now,
+            lastRealtimeMessageMs = now,
             lastError = null
         )
         _statuses.value = current

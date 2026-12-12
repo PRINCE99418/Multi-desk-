@@ -302,6 +302,7 @@ class SendQueueManager(
                     )
                 )
             }
+            com.multichat.deck.bridge.BridgeEventBus.requestImmediateSync(chat.packageName)
         } else {
             val err = response.error ?: "Send failed"
             db.chatMessageDao().updateDeliveryStatus(msgKey, DeliveryStatus.FAILED.name, err)
@@ -332,7 +333,8 @@ class SendQueueManager(
                 quotedFromMe = false,
                 quotedParticipantJid = null
             )
-            lastSendAtByChat[chat.chatKey] = System.currentTimeMillis()
+            val now = System.currentTimeMillis()
+            lastSendAtByChat[chat.chatKey] = now
             if (response.ok) {
                 val status = if (response.sentWithoutQuote) {
                     DeliveryStatus.SENT_WITHOUT_QUOTE.name
@@ -340,6 +342,20 @@ class SendQueueManager(
                     DeliveryStatus.SENT.name
                 }
                 db.chatMessageDao().updateDeliveryStatus(msg.messageKey, status, null)
+                val latestChat = db.deckChatDao().getByKey(chat.chatKey)
+                if (latestChat != null) {
+                    db.deckChatDao().upsert(
+                        latestChat.copy(
+                            needsReply = false,
+                            unreadCount = 0,
+                            lastMessageText = msg.text,
+                            lastMessageType = msg.messageType,
+                            lastMessageFromMe = true,
+                            lastMessageTimestamp = maxOf(latestChat.lastMessageTimestamp, now)
+                        )
+                    )
+                }
+                com.multichat.deck.bridge.BridgeEventBus.requestImmediateSync(chat.packageName)
             } else {
                 db.chatMessageDao().updateDeliveryStatus(
                     msg.messageKey,
@@ -347,6 +363,19 @@ class SendQueueManager(
                     response.error ?: "Retry failed"
                 )
             }
+            db.bridgeLogDao().insert(
+                BridgeLogEntity(
+                    timestamp = now,
+                    source = "DECK_SEND",
+                    eventType = if (response.ok) "retry_ok" else "retry_failed",
+                    summary = "${chat.displayName}: ${if (response.ok) "retry sent" else response.error}",
+                    payloadJson = response.toJson()
+                )
+            )
         }
+    }
+
+    suspend fun deleteFailedMessage(messageKey: String) {
+        db.chatMessageDao().deleteByKey(messageKey)
     }
 }

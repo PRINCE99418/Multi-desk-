@@ -19,6 +19,7 @@ import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
 import java.lang.ref.WeakReference
+import java.lang.reflect.Modifier
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -47,6 +48,7 @@ class XposedEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
             val hookSearchResultRef = AtomicReference(HookSearchResult())
             val liveInstances = ConcurrentHashMap<String, WeakReference<Any>>()
             val capturedSendTemplates = ConcurrentHashMap<String, Array<Any?>>()
+            val liveJidClasses = ConcurrentHashMap<String, Class<*>>()
             val recentFMessages: MutableMap<String, WeakReference<Any>> = Collections.synchronizedMap(
                 object : LinkedHashMap<String, WeakReference<Any>>(64, 0.75f, true) {
                     override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, WeakReference<Any>>?): Boolean {
@@ -76,7 +78,8 @@ class XposedEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
                 eventQueue = eventQueue,
                 liveInstances = liveInstances,
                 recentFMessages = recentFMessages,
-                capturedSendTemplates = capturedSendTemplates
+                capturedSendTemplates = capturedSendTemplates,
+                liveJidClasses = liveJidClasses
             )
             eventQueue.attachCommandBinder(socketServer.commandBinder)
             // Keep legacy socket server as secondary fallback for older SELinux policies
@@ -154,12 +157,14 @@ class XposedEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
 
                         installHooks(
                             pkg = pkg,
+                            contextProvider = { appContextRef.get() },
                             classLoader = lpparam.classLoader,
                             result = result,
                             eventQueue = eventQueue,
                             liveInstances = liveInstances,
                             recentFMessages = recentFMessages,
-                            capturedSendTemplates = capturedSendTemplates
+                            capturedSendTemplates = capturedSendTemplates,
+                            liveJidClasses = liveJidClasses
                         )
 
                         val finalReport = BridgeEvent.HookStatusReport(
@@ -223,16 +228,20 @@ class XposedEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
 
     private fun installHooks(
         pkg: String,
+        contextProvider: () -> Context?,
         classLoader: ClassLoader,
         result: HookSearchResult,
         eventQueue: ModuleEventQueue,
         liveInstances: ConcurrentHashMap<String, WeakReference<Any>>,
         recentFMessages: MutableMap<String, WeakReference<Any>>,
-        capturedSendTemplates: ConcurrentHashMap<String, Array<Any?>>
+        capturedSendTemplates: ConcurrentHashMap<String, Array<Any?>>,
+        liveJidClasses: ConcurrentHashMap<String, Class<*>>
     ) {
         // 0. Capture live DI instances & real argument templates for send & mark-read classes
         val allSendTargets = (listOfNotNull(result.sendQuotedText, result.sendPlainText) + result.sendFallbackCandidates)
             .distinctBy { it.className to it.methodName }
+        val sendClassNames = allSendTargets.mapTo(HashSet()) { it.className }
+
         allSendTargets.forEach { target ->
             runCatching {
                 val cls = XposedHelpers.findClass(target.className, classLoader)
@@ -259,6 +268,27 @@ class XposedEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
                 runCatching { XposedBridge.hookAllMethods(cls, target.methodName, methodHook) }
             }.onFailure {
                 XposedBridge.log("MultiChatDeck send capture hook skipped (${target.className}): ${it.message}")
+            }
+        }
+
+        // Also harvest live send-class instances from DirectReplyService / Conversation when they instantiate
+        if (sendClassNames.isNotEmpty()) {
+            val hostClasses = listOf(
+                "com.whatsapp.notification.DirectReplyService",
+                "com.whatsapp.notification.AndroidWear",
+                "com.whatsapp.Conversation"
+            )
+            for (hostName in hostClasses) {
+                runCatching {
+                    val hostCls = XposedHelpers.findClassIfExists(hostName, classLoader) ?: return@runCatching
+                    val harvestHook = object : XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            val hostObj = param.thisObject ?: return
+                            harvestMatchingFieldInstances(hostObj, sendClassNames, liveInstances)
+                        }
+                    }
+                    runCatching { XposedBridge.hookAllMethods(hostCls, "onCreate", harvestHook) }
+                }
             }
         }
 
@@ -291,7 +321,12 @@ class XposedEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
                                 val fmsg = param.args?.firstOrNull { arg ->
                                     arg != null && !arg.javaClass.name.startsWith("java.")
                                 } ?: return
-                                val event = extractMessageEvent(pkg, fmsg) ?: return
+                                val event = extractMessageEvent(
+                                    pkg = pkg,
+                                    fmsg = fmsg,
+                                    context = contextProvider(),
+                                    liveJidClasses = liveJidClasses
+                                ) ?: return
                                 when (event) {
                                     is BridgeEvent.IncomingMessage -> recentFMessages[event.messageId] = WeakReference(fmsg)
                                     is BridgeEvent.OutgoingMessage -> recentFMessages[event.messageId] = WeakReference(fmsg)
@@ -323,7 +358,13 @@ class XposedEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
                                 val argStatus = param.args?.firstOrNull { arg ->
                                     arg is Int && arg in setOf(0, 4, 5, 8, 13, 17)
                                 } as? Int
-                                val event = extractMessageEvent(pkg, fmsg, argStatus) ?: return
+                                val event = extractMessageEvent(
+                                    pkg = pkg,
+                                    fmsg = fmsg,
+                                    context = contextProvider(),
+                                    liveJidClasses = liveJidClasses,
+                                    overrideStatusInt = argStatus
+                                ) ?: return
                                 when (event) {
                                     is BridgeEvent.IncomingMessage -> recentFMessages[event.messageId] = WeakReference(fmsg)
                                     is BridgeEvent.OutgoingMessage -> recentFMessages[event.messageId] = WeakReference(fmsg)
@@ -385,55 +426,191 @@ class XposedEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
                         }
                     )
                 }.onFailure {
-                    // Silently skip if hook fails per spec
                     XposedBridge.log("MultiChatDeck optional context menu hook skipped: ${it.message}")
                 }
             }
         }
     }
 
-    private fun extractMessageEvent(pkg: String, fmsg: Any, overrideStatusInt: Int? = null): BridgeEvent? {
+    private fun harvestMatchingFieldInstances(
+        hostObj: Any,
+        targetClassNames: Set<String>,
+        liveInstances: ConcurrentHashMap<String, WeakReference<Any>>
+    ) {
+        runCatching {
+            var cls: Class<*>? = hostObj.javaClass
+            while (cls != null && cls != Any::class.java) {
+                for (f in cls.declaredFields) {
+                    if (Modifier.isStatic(f.modifiers) || f.type.isPrimitive) continue
+                    val value = runCatching {
+                        f.isAccessible = true
+                        f.get(hostObj)
+                    }.getOrNull() ?: continue
+                    val vName = value.javaClass.name
+                    if (vName in targetClassNames) {
+                        liveInstances[vName] = WeakReference(value)
+                    }
+                }
+                cls = cls.superclass
+            }
+        }
+    }
+
+    private data class ParsedFMessageKey(
+        val messageId: String,
+        val fromMe: Boolean,
+        val chatJid: String,
+        val jidObj: Any
+    )
+
+    private fun findFMessageKey(fmsg: Any): ParsedFMessageKey? {
+        var cls: Class<*>? = fmsg.javaClass
+        while (cls != null && cls != Any::class.java) {
+            for (field in cls.declaredFields) {
+                if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+                val fTypeName = field.type.name
+                if (fTypeName.startsWith("java.") || fTypeName.startsWith("android.")) continue
+                val candidate = runCatching {
+                    field.isAccessible = true
+                    field.get(fmsg)
+                }.getOrNull() ?: continue
+
+                val parsed = parseKeyObject(candidate)
+                if (parsed != null) return parsed
+            }
+            cls = cls.superclass
+        }
+        return null
+    }
+
+    private fun parseKeyObject(candidate: Any): ParsedFMessageKey? {
+        var msgId: String? = null
+        var fromMe: Boolean? = null
+        var jidObj: Any? = null
+        var chatJid: String? = null
+
+        var cls: Class<*>? = candidate.javaClass
+        while (cls != null && cls != Any::class.java) {
+            for (f in cls.declaredFields) {
+                if (Modifier.isStatic(f.modifiers)) continue
+                when {
+                    f.type == String::class.java -> {
+                        if (msgId == null) {
+                            val s = runCatching { f.isAccessible = true; f.get(candidate) as? String }.getOrNull()
+                            if (!s.isNullOrBlank() && !s.contains("@")) {
+                                msgId = s
+                            }
+                        }
+                    }
+                    f.type == Boolean::class.javaPrimitiveType -> {
+                        if (fromMe == null) {
+                            fromMe = runCatching { f.isAccessible = true; f.getBoolean(candidate) }.getOrNull()
+                        }
+                    }
+                    f.type.name.contains("Jid", ignoreCase = true) -> {
+                        if (jidObj == null) {
+                            val j = runCatching { f.isAccessible = true; f.get(candidate) }.getOrNull()
+                            val jStr = j?.toString()
+                            if (j != null && !jStr.isNullOrBlank() && isValidWhatsAppChatJid(jStr)) {
+                                jidObj = j
+                                chatJid = jStr
+                            }
+                        }
+                    }
+                }
+            }
+            cls = cls.superclass
+        }
+
+        if (msgId != null && fromMe != null && jidObj != null && chatJid != null) {
+            return ParsedFMessageKey(
+                messageId = msgId,
+                fromMe = fromMe,
+                chatJid = chatJid,
+                jidObj = jidObj
+            )
+        }
+        return null
+    }
+
+    private fun extractFMessageTimestamp(fmsg: Any): Long {
+        var cls: Class<*>? = fmsg.javaClass
+        while (cls != null && cls != Any::class.java) {
+            for (field in cls.declaredFields) {
+                if (Modifier.isStatic(field.modifiers)) continue
+                if (field.type == Long::class.javaPrimitiveType) {
+                    val v = runCatching { field.isAccessible = true; field.getLong(fmsg) }.getOrDefault(0L)
+                    if (v in 1_500_000_000_000L..4_000_000_000_000L) {
+                        return v
+                    }
+                }
+            }
+            cls = cls.superclass
+        }
+        return System.currentTimeMillis()
+    }
+
+    private fun extractFMessageText(fmsg: Any, messageId: String, context: Context?): String {
+        // 1. Check String fields on fmsg and its superclasses (skipping messageId, JIDs, MIME types)
+        var cls: Class<*>? = fmsg.javaClass
+        while (cls != null && cls != Any::class.java) {
+            for (field in cls.declaredFields) {
+                if (Modifier.isStatic(field.modifiers) || field.type != String::class.java) continue
+                val fName = field.name.lowercase()
+                if (fName.contains("jid") || fName.contains("mime") || fName.contains("hash") || fName.contains("key")) {
+                    continue
+                }
+                val s = runCatching { field.isAccessible = true; field.get(fmsg) as? String }.getOrNull()
+                if (!s.isNullOrBlank() &&
+                    s != messageId &&
+                    !s.contains("@s.whatsapp.net") &&
+                    !s.contains("@g.us") &&
+                    !s.contains("@lid") &&
+                    !s.startsWith("image/") &&
+                    !s.startsWith("video/") &&
+                    !s.startsWith("audio/") &&
+                    !s.startsWith("application/")
+                ) {
+                    return s
+                }
+            }
+            cls = cls.superclass
+        }
+
+        // 2. Fallback: read directly from WhatsApp's own msgstore.db by key_id
+        if (context != null) {
+            InProcessWhatsAppDbReader.readMessageTextByKeyId(context, messageId)?.let { return it }
+        }
+        return ""
+    }
+
+    private fun extractMessageEvent(
+        pkg: String,
+        fmsg: Any,
+        context: Context?,
+        liveJidClasses: ConcurrentHashMap<String, Class<*>>,
+        overrideStatusInt: Int? = null
+    ): BridgeEvent? {
         return runCatching {
-            val keyField = fmsg.javaClass.fields.firstOrNull { f ->
-                f.type.declaredFields.any { it.name.contains("id", ignoreCase = true) || it.type == String::class.java }
-            } ?: return@runCatching null
-            val keyObj = keyField.get(fmsg) ?: return@runCatching null
+            val key = findFMessageKey(fmsg) ?: return@runCatching null
 
-            val messageId = keyObj.javaClass.declaredFields
-                .firstOrNull { it.type == String::class.java }
-                ?.apply { isAccessible = true }
-                ?.get(keyObj) as? String
-                ?: return@runCatching null
+            // Capture live runtime JID class so ModuleSocketServer can always build valid WhatsApp 2.26 JIDs!
+            val jidCls = key.jidObj.javaClass
+            val suffix = when {
+                key.chatJid.endsWith("@g.us") -> "@g.us"
+                key.chatJid.endsWith("@lid") -> "@lid"
+                else -> "@s.whatsapp.net"
+            }
+            liveJidClasses[suffix] = jidCls
+            jidCls.superclass?.takeIf { it.name.contains("Jid", ignoreCase = true) }?.let {
+                liveJidClasses["base"] = it
+            }
 
-            val fromMe = keyObj.javaClass.declaredFields
-                .firstOrNull { it.type == Boolean::class.javaPrimitiveType }
-                ?.apply { isAccessible = true }
-                ?.getBoolean(keyObj)
-                ?: false
+            val isGroup = key.chatJid.endsWith("@g.us")
+            val timestamp = extractFMessageTimestamp(fmsg)
+            val text = extractFMessageText(fmsg, key.messageId, context)
 
-            val remoteJidObj = keyObj.javaClass.declaredFields
-                .firstOrNull { it.type.name.contains("Jid", ignoreCase = true) }
-                ?.apply { isAccessible = true }
-                ?.get(keyObj)
-            val chatJid = remoteJidObj?.toString()?.takeIf { isValidWhatsAppChatJid(it) } ?: return@runCatching null
-            val isGroup = chatJid.endsWith("@g.us")
-
-            val timestamp = fmsg.javaClass.declaredFields
-                .firstOrNull { it.type == Long::class.javaPrimitiveType && it.name.contains("time", ignoreCase = true) }
-                ?.apply { isAccessible = true }
-                ?.getLong(fmsg)
-                ?.takeIf { it > 1_000_000_000L }
-                ?: System.currentTimeMillis()
-
-            val text = runCatching {
-                XposedHelpers.callMethod(fmsg, "A0k") as? String
-            }.getOrNull() ?: fmsg.javaClass.declaredFields
-                .firstOrNull { it.type == String::class.java && !it.name.contains("jid", ignoreCase = true) }
-                ?.apply { isAccessible = true }
-                ?.get(fmsg) as? String
-                ?: ""
-
-            if (fromMe) {
+            if (key.fromMe) {
                 val detectedInt = overrideStatusInt ?: detectFMessageStatusInt(fmsg)
                 val mappedStatus = when (detectedInt) {
                     0 -> "SENDING"
@@ -443,11 +620,11 @@ class XposedEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
                 }
                 BridgeEvent.OutgoingMessage(
                     pkg = pkg,
-                    chatJid = chatJid,
+                    chatJid = key.chatJid,
                     isGroup = isGroup,
                     senderJid = "me",
                     senderName = "You",
-                    messageId = messageId,
+                    messageId = key.messageId,
                     text = text,
                     timestamp = timestamp,
                     status = mappedStatus
@@ -455,11 +632,11 @@ class XposedEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
             } else {
                 BridgeEvent.IncomingMessage(
                     pkg = pkg,
-                    chatJid = chatJid,
+                    chatJid = key.chatJid,
                     isGroup = isGroup,
-                    senderJid = chatJid,
-                    senderName = chatJid.substringBefore("@"),
-                    messageId = messageId,
+                    senderJid = key.chatJid,
+                    senderName = key.chatJid.substringBefore("@"),
+                    messageId = key.messageId,
                     text = text,
                     timestamp = timestamp
                 )

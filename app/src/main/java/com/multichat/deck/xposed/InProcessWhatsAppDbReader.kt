@@ -137,6 +137,29 @@ object InProcessWhatsAppDbReader {
         }
     }
 
+    fun readMessageTextByKeyId(context: Context, keyId: String): String? = runCatching {
+        if (keyId.isBlank()) return@runCatching null
+        val msgstore = context.getDatabasePath("msgstore.db")
+        if (!msgstore.exists()) return@runCatching null
+        openReadOnly(msgstore).use { db ->
+            val tables = getTables(db)
+            val table = when {
+                "message" in tables -> "message"
+                "messages" in tables -> "messages"
+                else -> return@use null
+            }
+            val cols = getColumns(db, table)
+            if ("key_id" !in cols) return@use null
+            val textCol = listOf("text_data", "data").firstOrNull { it in cols } ?: return@use null
+            db.rawQuery(
+                "SELECT $textCol FROM $table WHERE key_id = ? LIMIT 1",
+                arrayOf(keyId)
+            ).use { c ->
+                if (c.moveToFirst()) c.getString(0)?.takeIf { it.isNotBlank() } else null
+            }
+        }
+    }.getOrNull()
+
     private fun openReadOnly(file: File): SQLiteDatabase {
         return SQLiteDatabase.openDatabase(
             file.absolutePath,

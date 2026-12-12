@@ -55,7 +55,7 @@ class DexKitHookFinder(
     private val moduleApkPath: String? = null
 ) {
     companion object {
-        const val CACHE_SCHEMA_VERSION = 5
+        const val CACHE_SCHEMA_VERSION = 6
         private const val PREFS_NAME = "multichat_deck_dexkit_cache"
 
         const val HOOK_INCOMING = "incoming_message"
@@ -63,6 +63,27 @@ class DexKitHookFinder(
         const val HOOK_SEND_QUOTED = "send_quoted_text"
         const val HOOK_CHAT_LIST = "chat_list_and_contacts"
         const val HOOK_CONTEXT_MENU = "whatsapp_context_menu"
+
+        private val BLOCKED_CLASS_TOKENS = listOf(
+            "voip", "calling", "signaling", "webrtc", "ringtone", "calllog", "callactivity",
+            "status", "newsletter", "channel", "payment", "upi", "catalog", "commerce", "product",
+            "order", "cart", "poll", "location", "sticker", "avatar", "reaction", "backup",
+            "restore", "migration", "gdrive", "analytics", "telemetry", "spam", "report", "abuse",
+            "privacy", "settings", "registration", "auth", "companion", "syncd", "historysync",
+            "genai", "metaai", "community", "invite", "linkpreview", "media", "photo", "video",
+            "audio", "ptt", "voice", "document", "vcard", "gallery", "camera", "transcode",
+            "upload", "download", "mms", "revoke", "delete", "schedule", "broadcast", "wamsys",
+            "iq", "xmpp", "protocol", "network", "socket", "ping", "presence", "typing"
+        )
+
+        private val BLOCKED_STRING_TOKENS = listOf(
+            "voip", "signaling", "call_id", "sdp", "preaccept", "newsletter", "status_psa"
+        )
+
+        private val PRIMITIVE_AND_BOXED = setOf(
+            "boolean", "byte", "short", "int", "long", "float", "double", "char",
+            "java.lang.Boolean", "java.lang.Integer", "java.lang.Long"
+        )
     }
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -103,7 +124,7 @@ class DexKitHookFinder(
                 val sendPlain = sendCandidates.firstOrNull { it.paramTypes.size in 2..12 } ?: sendQuoted
                 val fallbacks = sendCandidates
                     .filter { it != sendQuoted && it != sendPlain }
-                    .take(3)
+                    .take(6)
 
                 statuses[HOOK_SEND_QUOTED] = when {
                     sendQuoted != null -> "found (${sendQuoted.shortLabel()})"
@@ -201,16 +222,41 @@ class DexKitHookFinder(
             ).firstOrNull()?.toDiscovered()
     }.getOrNull()
 
-    private fun isPlausibleSendMethod(method: MethodData, requireQuoteSlot: Boolean): Boolean {
-        if (method.methodName == "<init>" || method.methodName == "<clinit>") return false
-        val clsName = method.className
-        if (clsName.startsWith("android.") || clsName.startsWith("androidx.") || clsName.startsWith("java.") || clsName.startsWith("kotlin.")) {
-            return false
+    private fun isBlockedClass(className: String): Boolean {
+        if (className.startsWith("android.") ||
+            className.startsWith("androidx.") ||
+            className.startsWith("java.") ||
+            className.startsWith("javax.") ||
+            className.startsWith("kotlin.") ||
+            className.startsWith("kotlinx.") ||
+            className.startsWith("com.google.") ||
+            className.startsWith("com.facebook.") ||
+            className.startsWith("org.")
+        ) {
+            return true
         }
+        val lower = className.lowercase()
+        return BLOCKED_CLASS_TOKENS.any { token -> lower.contains(token) }
+    }
+
+    private fun isPlausibleSendMethod(method: MethodData, requireQuoteSlot: Boolean): Boolean {
+        val mName = method.methodName
+        // Reject constructors, static initializers, Java/Kotlin synthetic lambdas & accessors
+        if (mName == "<init>" || mName == "<clinit>" || mName.contains("$")) return false
+        val clsName = method.className
+        if (isBlockedClass(clsName)) return false
+
         val params = method.paramTypeNames
         val minParams = if (requireQuoteSlot) 4 else 2
         if (params.size !in minParams..24) return false
         if (method.returnTypeName == "java.lang.String") return false
+
+        // Reject methods with VoIP/signaling/newsletter string literals
+        val usedStrings = runCatching { method.usingStrings }.getOrDefault(emptyList())
+        if (usedStrings.any { s -> BLOCKED_STRING_TOKENS.any { tok -> s.contains(tok, ignoreCase = true) } }) {
+            return false
+        }
+
         val hasText = params.any { it == "java.lang.String" || it == "java.lang.CharSequence" }
         val hasRecipient = params.any {
             it == "java.util.List" ||
@@ -234,43 +280,60 @@ class DexKitHookFinder(
         return true
     }
 
-    private fun scoreSendCandidate(method: MethodData, bonus: Int = 0): Int {
+    private fun scoreSendCandidate(
+        method: MethodData,
+        fmsgTypes: Set<String>,
+        bonus: Int = 0
+    ): Int {
         var score = bonus
         val params = method.paramTypeNames
-        if (params.any { it == "java.util.List" }) score += 22
+        if (params.any { it == "java.util.List" }) score += 26
         if (params.any { it.contains("Jid", ignoreCase = true) }) score += 16
         if (params.any { it == "java.lang.String" }) score += 12
-        if (method.returnTypeName == "void") score += 10
-        if (params.size in 5..15) score += 14
+        if (fmsgTypes.isNotEmpty() && params.any { it in fmsgTypes }) score += 45
+        if (method.returnTypeName == "void") score += 14
+        if (params.size in 5..16) score += 20
         val clsLower = method.className.lowercase()
-        if (clsLower.contains("useractions") || clsLower.contains("sendmessage")) score += 35
-        if (method.methodName.contains("send", ignoreCase = true)) score += 20
+        if (clsLower.contains("useractions") || clsLower.contains("sendmessage")) score += 40
+        // Obfuscated core classes in X.* or com.whatsapp.* are the real UserActions singletons in 2.26
+        if (method.className.startsWith("X.")) score += 10
+        val usedStrings = runCatching { method.usingStrings }.getOrDefault(emptyList())
+        if (usedStrings.any {
+                it.contains("UserActions", ignoreCase = true) ||
+                    it.contains("sendTextMessage", ignoreCase = true) ||
+                    it.contains("cannot send empty message", ignoreCase = true)
+            }
+        ) {
+            score += 45
+        }
         return score
     }
 
     /**
      * Multi-strategy send discovery engineered for WhatsApp 2.24–2.26+ obfuscation:
-     * 1) Manifest-anchored DirectReplyService / AndroidWear + Runnable/Lambda 3-hop call-graph BFS
-     * 2) Structural FMessage signature using the already-discovered incomingMessage FMessage class & superclass
-     * 3) UserActions / Conversation send string anchors
+     * 1) Manifest-anchored DirectReplyService / AndroidWear / Conversation + Runnable/Lambda 4-hop call-graph BFS
+     *    (traversing THROUGH synthetic lambdas & Runnables while never picking a lambda itself!)
+     * 2) Structural FMessage signature using incomingMessage's verified FMessage class & superclass chain
+     * 3) Precise UserActions / Conversation send string anchors (strictly excluding VoIP/signaling/media)
      */
     private fun discoverAllSendCandidates(
         bridge: DexKitBridge,
         incomingMethod: DiscoveredMethod?
     ): List<DiscoveredMethod> {
+        val fmsgTypes = resolveFMessageHierarchy(bridge, incomingMethod)
         val scored = LinkedHashMap<String, Pair<DiscoveredMethod, Int>>()
 
         fun record(m: MethodData, bonus: Int) {
             val disc = m.toDiscovered()
             val key = disc.serialize()
-            val sc = scoreSendCandidate(m, bonus)
+            val sc = scoreSendCandidate(m, fmsgTypes, bonus)
             val prev = scored[key]
             if (prev == null || sc > prev.second) {
                 scored[key] = disc to sc
             }
         }
 
-        // Strategy 1: Manifest-anchored DirectReplyService & AndroidWear + Runnable/Lambda 3-hop BFS
+        // Strategy 1: Manifest-anchored DirectReplyService & AndroidWear + 4-hop BFS (following Runnables & lambdas)
         runCatching {
             val entryMethods = mutableListOf<MethodData>()
             for (namePattern in listOf("DirectReplyService", "DirectReply", "AndroidWear", "ReplyService")) {
@@ -280,8 +343,10 @@ class DexKitHookFinder(
                             ClassMatcher.create().className(namePattern, StringMatchType.Contains, true)
                         )
                     )
-                    for (cls in classes.take(8)) {
-                        entryMethods.addAll(cls.methods)
+                    for (cls in classes.take(10)) {
+                        if (!isBlockedClass(cls.name)) {
+                            entryMethods.addAll(cls.methods)
+                        }
                     }
                 }
             }
@@ -296,7 +361,7 @@ class DexKitHookFinder(
                     )
                 )
             }
-            for (tag in listOf("DIRECT_REPLY", "remote_reply", "DirectReplyService", "direct_reply")) {
+            for (tag in listOf("DIRECT_REPLY", "remote_reply", "DirectReplyService", "direct_reply", "direct_reply_input")) {
                 runCatching {
                     entryMethods.addAll(
                         bridge.findMethod(
@@ -310,28 +375,27 @@ class DexKitHookFinder(
 
             val queue = ArrayDeque<Pair<MethodData, Int>>()
             val visited = HashSet<String>()
-            entryMethods.take(40).forEach { m ->
+            entryMethods.take(60).forEach { m ->
                 val id = "${m.className}#${m.methodName}#${m.paramCount}"
                 if (visited.add(id)) queue.add(m to 0)
             }
 
             var expanded = 0
-            while (queue.isNotEmpty() && expanded < 260) {
+            while (queue.isNotEmpty() && expanded < 550) {
                 val (cur, depth) = queue.removeFirst()
                 expanded++
                 val invokes = runCatching { cur.invokes }.getOrDefault(emptyList())
                 for (inv in invokes) {
+                    val invCls = inv.className
+                    if (isBlockedClass(invCls)) continue
+
                     if (isPlausibleSendMethod(inv, requireQuoteSlot = true)) {
-                        record(inv, bonus = 70 - depth * 10)
+                        record(inv, bonus = 100 - depth * 12)
                     } else if (isPlausibleSendMethod(inv, requireQuoteSlot = false)) {
-                        record(inv, bonus = 45 - depth * 10)
+                        record(inv, bonus = 60 - depth * 10)
                     }
 
-                    if (depth >= 2) continue
-                    val invCls = inv.className
-                    if (invCls.startsWith("android.") || invCls.startsWith("androidx.") || invCls.startsWith("java.") || invCls.startsWith("kotlin.")) {
-                        continue
-                    }
+                    if (depth >= 4) continue
 
                     // Follow Runnable / Callable / Lambda constructors -> run() / call() / invoke()!
                     if (inv.methodName == "<init>") {
@@ -346,7 +410,8 @@ class DexKitHookFinder(
                                     }
                                 }
                         }
-                    } else if (inv.paramCount in 0..20) {
+                    } else if (inv.paramCount in 0..22) {
+                        // Traverse THROUGH lambda$/access$ bridges so we reach the real UserActions method they call!
                         val iid = "${inv.className}#${inv.methodName}#${inv.paramCount}"
                         if (visited.add(iid)) {
                             queue.add(inv to (depth + 1))
@@ -356,60 +421,41 @@ class DexKitHookFinder(
             }
         }
 
-        // Strategy 2: Structural FMessage signature using incomingMessage's exact FMessage class & superclass
-        if (incomingMethod != null) {
+        // Strategy 2: Structural FMessage signature using incomingMessage's verified FMessage class & superclasses
+        if (fmsgTypes.isNotEmpty()) {
             runCatching {
-                val fmsgTypes = linkedSetOf<String>()
-                incomingMethod.paramTypes
-                    .firstOrNull { !it.startsWith("java.") && it !in PRIMITIVE_AND_BOXED }
-                    ?.let { fmsgName ->
-                        fmsgTypes.add(fmsgName)
-                        var curName: String? = fmsgName
-                        repeat(3) {
-                            val clsData = curName?.let { runCatching { bridge.getClassData(it) }.getOrNull() }
-                            val sup = clsData?.superClass?.name
-                            if (!sup.isNullOrBlank() && sup != "java.lang.Object") {
-                                fmsgTypes.add(sup)
-                                curName = sup
-                            } else {
-                                curName = null
-                            }
-                        }
-                    }
-
                 for (fmsgType in fmsgTypes) {
                     val listAndFmsg = runCatching {
                         bridge.findMethod(
                             FindMethod.create().matcher(
                                 MethodMatcher.create()
-                                    .paramCount(5..24)
+                                    .paramCount(4..24)
                                     .addParamType("java.util.List")
                                     .addParamType("java.lang.String")
                                     .addParamType(fmsgType)
                             )
                         )
                     }.getOrDefault(emptyList())
-                    for (m in listAndFmsg.take(25)) {
+                    for (m in listAndFmsg.take(35)) {
                         if (isPlausibleSendMethod(m, requireQuoteSlot = true)) {
-                            record(m, bonus = 60)
+                            record(m, bonus = 75)
                         }
                     }
                 }
             }
         }
 
-        // Strategy 3: Direct method-level & class-level UserActions / Conversation string anchors
+        // Strategy 3: Precise UserActions / Conversation text-send string anchors
         runCatching {
             val directPatterns = listOf(
                 "UserActions/sendTextMessage",
                 "useractions/useractionsendmessage",
                 "useractions/sendmessage",
                 "UserActions/sendMessage",
-                "sendTextMessage",
                 "Conversation/sendTextMessage",
-                "sendMessage/quoted",
-                "send_text_message",
-                "sendMessage/"
+                "cannot send empty message",
+                "sendTextMessage",
+                "send_text_message"
             )
             for (pattern in directPatterns) {
                 val hits = bridge.findMethod(
@@ -419,11 +465,11 @@ class DexKitHookFinder(
                             .paramCount(2..24)
                     )
                 )
-                for (m in hits.take(20)) {
+                for (m in hits.take(25)) {
                     if (isPlausibleSendMethod(m, requireQuoteSlot = true)) {
-                        record(m, bonus = 80)
+                        record(m, bonus = 90)
                     } else if (isPlausibleSendMethod(m, requireQuoteSlot = false)) {
-                        record(m, bonus = 50)
+                        record(m, bonus = 55)
                     }
                 }
             }
@@ -431,10 +477,9 @@ class DexKitHookFinder(
             val classPatterns = listOf(
                 "useractions/",
                 "UserActions/",
-                "sendTextMessage",
                 "cannot send empty message",
-                "send_text_message",
-                "quoted_message"
+                "sendTextMessage",
+                "send_text_message"
             )
             for (pattern in classPatterns) {
                 val sendClasses = bridge.findClass(
@@ -443,6 +488,7 @@ class DexKitHookFinder(
                     )
                 )
                 for (cls in sendClasses.take(20)) {
+                    if (isBlockedClass(cls.name)) continue
                     val methods = cls.findMethod(
                         FindMethod.create().matcher(
                             MethodMatcher.create().paramCount(4..24)
@@ -450,7 +496,7 @@ class DexKitHookFinder(
                     )
                     for (m in methods) {
                         if (isPlausibleSendMethod(m, requireQuoteSlot = true)) {
-                            record(m, bonus = 40)
+                            record(m, bonus = 65)
                         }
                     }
                 }
@@ -461,7 +507,37 @@ class DexKitHookFinder(
             .sortedByDescending { it.second }
             .map { it.first }
             .distinctBy { it.serialize() }
-            .take(5)
+            .take(8)
+    }
+
+    private fun resolveFMessageHierarchy(
+        bridge: DexKitBridge,
+        incomingMethod: DiscoveredMethod?
+    ): Set<String> {
+        val fmsgTypes = linkedSetOf<String>()
+        if (incomingMethod == null) return fmsgTypes
+        runCatching {
+            val candidates = incomingMethod.paramTypes.filter { p ->
+                !p.startsWith("java.") &&
+                    !p.startsWith("android.") &&
+                    !p.contains("Jid", ignoreCase = true) &&
+                    p !in PRIMITIVE_AND_BOXED
+            }
+            for (candName in candidates) {
+                var curName: String? = candName
+                repeat(4) {
+                    val name = curName ?: return@repeat
+                    if (name == "java.lang.Object") {
+                        curName = null
+                        return@repeat
+                    }
+                    fmsgTypes.add(name)
+                    val clsData = runCatching { bridge.getClassData(name) }.getOrNull()
+                    curName = clsData?.superClass?.name?.takeIf { it.isNotBlank() && it != "java.lang.Object" }
+                }
+            }
+        }
+        return fmsgTypes
     }
 
     private fun findMarkReadMethod(bridge: DexKitBridge): DiscoveredMethod? = runCatching {
@@ -478,11 +554,6 @@ class DexKitHookFinder(
                 )
             ).firstOrNull()?.toDiscovered()
     }.getOrNull()
-
-    private val PRIMITIVE_AND_BOXED = setOf(
-        "boolean", "byte", "short", "int", "long", "float", "double", "char",
-        "java.lang.Boolean", "java.lang.Integer", "java.lang.Long"
-    )
 
     private fun findChatListContextMenuMethod(bridge: DexKitBridge): DiscoveredMethod? = runCatching {
         val classes = bridge.findClass(

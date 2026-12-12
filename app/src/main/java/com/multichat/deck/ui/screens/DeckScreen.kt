@@ -134,18 +134,12 @@ fun DeckScreen(
         topBar = {
             TopAppBar(
                 title = {
-                    Column {
-                        Text(
-                            text = "MultiChat Deck",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            CounterText("Unread", state.counters.unread, EmeraldPrimary)
-                            CounterText("Needs reply", state.counters.needsReply, AmberNeedsReply)
-                            CounterText("Pinned", state.counters.pinned, MaterialTheme.colorScheme.secondary)
-                        }
-                    }
+                    Text(
+                        text = "MultiChat Deck",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
                 },
                 actions = {
                     if (state.allChats.isNotEmpty()) {
@@ -198,6 +192,20 @@ fun DeckScreen(
                 .padding(innerPadding)
                 .imePadding()
         ) {
+            // Crisp single-line status counters strip (never squeezed by TopAppBar actions)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 2.dp)
+            ) {
+                CounterText("Unread", state.counters.unread, EmeraldPrimary)
+                CounterText("Needs reply", state.counters.needsReply, AmberNeedsReply)
+                CounterText("Pinned", state.counters.pinned, MaterialTheme.colorScheme.secondary)
+            }
+
             // Filter chips row
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -329,6 +337,7 @@ fun DeckScreen(
                             onSendSingleTag = { tag, txt -> viewModel.sendSingleTag(chat, tag, txt) },
                             onSendAllTags = { updatedTags -> viewModel.sendAllTags(chat, updatedTags) },
                             onRetryFailedMessage = { msg -> viewModel.retryFailedMessage(chat, msg) },
+                            onDeleteFailedMessage = { msg -> viewModel.deleteFailedMessage(msg) },
                             onInsertQuickReply = { updatedDraft -> viewModel.updateMainDraft(chat.chatKey, updatedDraft) }
                         )
                     }
@@ -485,7 +494,7 @@ fun DeckScreen(
 
 @Composable
 private fun CounterText(label: String, count: Int, color: androidx.compose.ui.graphics.Color) {
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         Box(
             modifier = Modifier
                 .size(7.dp)
@@ -494,7 +503,9 @@ private fun CounterText(label: String, count: Int, color: androidx.compose.ui.gr
         Text(
             text = "$label: $count",
             style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            softWrap = false
         )
     }
 }

@@ -128,6 +128,9 @@ interface ChatMessageDao {
     @Query("UPDATE chat_messages SET reactionEmoji = :emoji WHERE packageName = :pkg AND chatJid = :chatJid AND messageId = :messageId")
     suspend fun updateReaction(pkg: String, chatJid: String, messageId: String, emoji: String?)
 
+    @Query("DELETE FROM chat_messages WHERE messageKey = :messageKey")
+    suspend fun deleteByKey(messageKey: String)
+
     @Query("DELETE FROM chat_messages WHERE chatKey = :chatKey")
     suspend fun deleteForChat(chatKey: String)
 

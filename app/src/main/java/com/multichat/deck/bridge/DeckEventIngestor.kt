@@ -54,9 +54,7 @@ class DeckEventIngestor(
                     return
                 }
                 val resolvedJid = if (source == "NOTIFICATION") {
-                    db.deckChatDao().findByDisplayName(event.pkg, event.senderName)?.chatJid
-                        ?: db.seenChatDao().findByDisplayName(event.pkg, event.senderName)?.chatJid
-                        ?: event.chatJid
+                    resolveNotificationChatJid(event.pkg, event.senderName, event.chatJid)
                 } else {
                     event.chatJid
                 }
@@ -70,7 +68,17 @@ class DeckEventIngestor(
                 val preview = formatPreview(event.type, event.text, event.caption)
                 val displayName = if (event.isGroup) resolvedJid.substringBefore("@") else event.senderName.ifBlank { resolvedJid.substringBefore("@") }
 
-                val dupWindow = if (source == "NOTIFICATION") 60_000L else 3_000L
+                // Deduplicate ONLY when matching an exact messageId or reconciling a synthetic notification placeholder.
+                // Never drop two distinct real WhatsApp messages just because they have the same text (e.g. "ok", "Acha").
+                val exactExisting = db.chatMessageDao().findByMessageId(event.pkg, resolvedJid, event.messageId)
+                if (exactExisting != null) {
+                    if (source == "XPOSED") {
+                        BridgeStatusStore.markRealtimeMessage(event.pkg)
+                    }
+                    return
+                }
+
+                val dupWindow = if (source == "NOTIFICATION") 25_000L else 15_000L
                 val existingDup = if (event.text.isNotBlank()) {
                     db.chatMessageDao().findRecentByText(
                         chatKey = chatKey,
@@ -82,9 +90,17 @@ class DeckEventIngestor(
                 } else {
                     null
                 }
-                if (existingDup != null) {
+                val isSyntheticReconciliation = existingDup != null && (
+                    source == "NOTIFICATION" ||
+                        existingDup.messageId.startsWith("notif_") ||
+                        existingDup.messageId == event.messageId
+                    )
+                if (isSyntheticReconciliation && existingDup != null) {
+                    if (source == "XPOSED" && existingDup.messageId.startsWith("notif_")) {
+                        db.chatMessageDao().linkWhatsAppMessageId(existingDup.messageKey, event.messageId, existingDup.deliveryStatus)
+                    }
                     if (source == "XPOSED") {
-                        BridgeStatusStore.markHeartbeat(event.pkg)
+                        BridgeStatusStore.markRealtimeMessage(event.pkg)
                     }
                     return
                 }
@@ -129,7 +145,8 @@ class DeckEventIngestor(
                         deliveryStatus = "NONE",
                         quotedMessageId = event.quotedMessageId,
                         quotedSenderName = event.quotedSenderName ?: quotedMsg?.senderName,
-                        quotedText = event.quotedText ?: quotedMsg?.text
+                        quotedText = event.quotedText ?: quotedMsg?.text,
+                        whatsappMessageId = if (source == "XPOSED") event.messageId else null
                     )
                 )
 
@@ -150,7 +167,7 @@ class DeckEventIngestor(
                     }
                 }
                 if (source == "XPOSED") {
-                    BridgeStatusStore.markHeartbeat(event.pkg)
+                    BridgeStatusStore.markRealtimeMessage(event.pkg)
                 }
             }
 
@@ -158,7 +175,7 @@ class DeckEventIngestor(
                 val chatKey = buildChatKey(event.pkg, event.chatJid)
                 val preview = formatPreview(event.type, event.text, event.caption)
 
-                // Reconcile against pending/sent local_* message created by SendQueueManager so outgoing replies never double
+                // Reconcile ONLY against synthetic local_* messages created by SendQueueManager so real repeated texts never collide
                 val recentLocal = if (event.text.isNotBlank()) {
                     db.chatMessageDao().findRecentByText(
                         chatKey = chatKey,
@@ -166,7 +183,7 @@ class DeckEventIngestor(
                         text = event.text.trim(),
                         minTs = event.timestamp - 120_000L,
                         maxTs = event.timestamp + 120_000L
-                    )
+                    )?.takeIf { it.messageId.startsWith("local_") && it.whatsappMessageId == null }
                 } else {
                     null
                 }
@@ -178,7 +195,7 @@ class DeckEventIngestor(
                         status = bestStatus
                     )
                     if (source == "XPOSED") {
-                        BridgeStatusStore.markHeartbeat(event.pkg)
+                        BridgeStatusStore.markRealtimeMessage(event.pkg)
                     }
                     return
                 }
@@ -234,7 +251,7 @@ class DeckEventIngestor(
                     }
                 }
                 if (source == "XPOSED") {
-                    BridgeStatusStore.markHeartbeat(event.pkg)
+                    BridgeStatusStore.markRealtimeMessage(event.pkg)
                 }
             }
 
@@ -338,6 +355,36 @@ class DeckEventIngestor(
             "CONTACT" -> "[Contact]"
             else -> ""
         }
+    }
+
+    private suspend fun resolveNotificationChatJid(pkg: String, rawSenderName: String, fallbackJid: String): String {
+        val cleaned = rawSenderName
+            .replace(Regex("[\\u200E\\u200F\\u202A-\\u202E\\u2066-\\u2069]"), "")
+            .replace(Regex("\\s*\\(\\d+\\s+[^)]*\\)\\s*$"), "")
+            .trim()
+            .replace(Regex("\\s+"), " ")
+        if (cleaned.isBlank()) return fallbackJid
+
+        db.deckChatDao().findByDisplayName(pkg, cleaned)?.chatJid?.let { return it }
+        db.seenChatDao().findByDisplayName(pkg, cleaned)?.chatJid?.let { return it }
+
+        val digits = cleaned.filter { it.isDigit() }
+        val lower = cleaned.lowercase()
+        val deckChats = db.deckChatDao().getAllDeckChats().filter { it.packageName == pkg }
+        deckChats.firstOrNull { c ->
+            val cn = c.displayName.trim().lowercase()
+            cn == lower ||
+                (digits.length >= 7 && c.chatJid.substringBefore("@").filter { it.isDigit() }.endsWith(digits.takeLast(10)))
+        }?.chatJid?.let { return it }
+
+        val seenChats = db.seenChatDao().getByPackage(pkg)
+        seenChats.firstOrNull { s ->
+            val sn = s.displayName.trim().lowercase()
+            sn == lower ||
+                (digits.length >= 7 && s.chatJid.substringBefore("@").filter { it.isDigit() }.endsWith(digits.takeLast(10)))
+        }?.chatJid?.let { return it }
+
+        return fallbackJid
     }
 
     companion object {

@@ -523,4 +523,76 @@ class SendQueueManagerTest {
         assertEquals("Support Desk", parsedLink!!.displayName)
         assertEquals("923451234567@s.whatsapp.net", parsedLink.chatJid)
     }
+
+    @Test
+    fun `distinct incoming messages with identical text are preserved and failed retry updates chat state`() = runBlocking {
+        val ingestor = DeckEventIngestor(db, settingsRepo)
+        val now = 1733875200000L
+        val chat = DeckChatEntity(
+            chatKey = com.multichat.deck.data.model.buildChatKey("com.whatsapp", "923009998877@s.whatsapp.net"),
+            packageName = "com.whatsapp",
+            chatJid = "923009998877@s.whatsapp.net",
+            displayName = "Ami Telenor"
+        )
+        db.deckChatDao().upsert(chat)
+
+        // Two separate real WhatsApp messages with the exact same text "Acha" 2 seconds apart must BOTH appear
+        ingestor.ingest(
+            BridgeEvent.IncomingMessage(
+                pkg = "com.whatsapp",
+                chatJid = chat.chatJid,
+                isGroup = false,
+                senderJid = chat.chatJid,
+                senderName = chat.displayName,
+                messageId = "WA_REAL_1",
+                text = "Acha",
+                timestamp = now
+            ),
+            source = "XPOSED"
+        )
+        ingestor.ingest(
+            BridgeEvent.IncomingMessage(
+                pkg = "com.whatsapp",
+                chatJid = chat.chatJid,
+                isGroup = false,
+                senderJid = chat.chatJid,
+                senderName = chat.displayName,
+                messageId = "WA_REAL_2",
+                text = "Acha",
+                timestamp = now + 2000L
+            ),
+            source = "XPOSED"
+        )
+
+        val msgs = db.chatMessageDao().getMessagesForChat(chat.chatKey)
+        assertEquals(2, msgs.size)
+        assertEquals(2, db.deckChatDao().getByKey(chat.chatKey)?.unreadCount)
+
+        // Failed send then retry succeeds -> clears needsReply and unreadCount
+        var shouldSucceed = false
+        val transport = SendTransport { _, _, _, _, _, _, _ ->
+            if (shouldSucceed) SendResponse(ok = true, messageId = "mcd_ok")
+            else SendResponse(ok = false, error = "temp_err")
+        }
+        val queue = SendQueueManager(db, settingsRepo, transport)
+        queue.enqueuePlainReply(chat, "ji")
+        var failedMsg: com.multichat.deck.data.db.ChatMessageEntity? = null
+        repeat(20) {
+            failedMsg = db.chatMessageDao().getMessagesForChat(chat.chatKey)
+                .firstOrNull { it.fromMe && it.deliveryStatus == "FAILED" }
+            if (failedMsg != null) return@repeat
+            kotlinx.coroutines.delay(50L)
+        }
+        assertTrue(failedMsg != null)
+
+        shouldSucceed = true
+        queue.retryFailedMessage(chat, failedMsg!!)
+        val updatedChat = db.deckChatDao().getByKey(chat.chatKey)!!
+        assertEquals(false, updatedChat.needsReply)
+        assertEquals(0, updatedChat.unreadCount)
+        assertEquals("ji", updatedChat.lastMessageText)
+
+        queue.deleteFailedMessage(failedMsg!!.messageKey)
+        assertEquals(2, db.chatMessageDao().getMessagesForChat(chat.chatKey).size)
+    }
 }

@@ -451,10 +451,13 @@ class DeckRepository(
                     val matched = byKey[dbMsg.messageKey]
                         ?: byWaId[dbMsg.messageId]
                         ?: if (dbTrim.isNotBlank()) {
+                            // Fuzzy text reconciliation ONLY against synthetic local_* / notif_* rows so two real WhatsApp messages with the same text (e.g. "ok", "Acha") are NEVER swallowed!
                             val windowMs = if (dbMsg.fromMe) 120_000L else 60_000L
                             existingList.filter { ex ->
                                 ex.messageKey !in matchedLocalKeys &&
                                     ex.fromMe == dbMsg.fromMe &&
+                                    (ex.messageId.startsWith("local_") || ex.messageId.startsWith("notif_")) &&
+                                    ex.whatsappMessageId == null &&
                                     ex.text.trim() == dbTrim &&
                                     abs(ex.timestamp - dbMsg.timestamp) < windowMs
                             }.minByOrNull { abs(it.timestamp - dbMsg.timestamp) }
@@ -472,10 +475,16 @@ class DeckRepository(
                             }
                             db.chatMessageDao().linkWhatsAppMessageId(matched.messageKey, dbMsg.messageId, best)
                             syncedUpdates++
+                        } else if (!dbMsg.fromMe && matched.whatsappMessageId == null) {
+                            db.chatMessageDao().linkWhatsAppMessageId(matched.messageKey, dbMsg.messageId, matched.deliveryStatus)
                         }
                     } else {
                         toInsert.add(dbMsg)
-                        if (!dbMsg.fromMe && dbMsg.timestamp > chat.lastMessageTimestamp) {
+                        val isRecentIncoming = !dbMsg.fromMe && (
+                            dbMsg.timestamp > chat.lastMessageTimestamp ||
+                                (existingList.isNotEmpty() && dbMsg.timestamp >= chat.lastMessageTimestamp - 300_000L)
+                            )
+                        if (isRecentIncoming) {
                             newIncomingCount++
                         }
                     }
@@ -488,15 +497,21 @@ class DeckRepository(
                 }
 
                 val latest = res.data.last()
-                if (latest.timestamp > chat.lastMessageTimestamp || newIncomingCount > 0) {
-                    val latestPreview = latest.text.ifBlank { "[${latest.messageType}]" }
+                val newestInsertedIncoming = toInsert.filter { !it.fromMe }.maxByOrNull { it.timestamp }
+                if (latest.timestamp > chat.lastMessageTimestamp || newIncomingCount > 0 || newestInsertedIncoming != null) {
+                    val effectiveLatest = if (newestInsertedIncoming != null && newestInsertedIncoming.timestamp >= latest.timestamp) {
+                        newestInsertedIncoming
+                    } else {
+                        latest
+                    }
+                    val latestPreview = effectiveLatest.text.ifBlank { "[${effectiveLatest.messageType}]" }
                     db.deckChatDao().upsert(
                         chat.copy(
                             lastMessageText = latestPreview,
-                            lastMessageType = latest.messageType,
-                            lastMessageFromMe = latest.fromMe,
-                            lastMessageTimestamp = maxOf(chat.lastMessageTimestamp, latest.timestamp),
-                            needsReply = if (!latest.fromMe) true else chat.needsReply,
+                            lastMessageType = effectiveLatest.messageType,
+                            lastMessageFromMe = effectiveLatest.fromMe,
+                            lastMessageTimestamp = maxOf(chat.lastMessageTimestamp, effectiveLatest.timestamp),
+                            needsReply = if (!effectiveLatest.fromMe || newIncomingCount > 0) true else chat.needsReply,
                             unreadCount = chat.unreadCount + newIncomingCount
                         )
                     )
@@ -602,6 +617,10 @@ class DeckRepository(
 
     suspend fun retryFailedMessage(chat: DeckChatEntity, msg: ChatMessageEntity) {
         sendQueueManager.retryFailedMessage(chat, msg)
+    }
+
+    suspend fun deleteFailedMessage(messageKey: String) {
+        sendQueueManager.deleteFailedMessage(messageKey)
     }
 
     suspend fun addQuickReply(chatKey: String?, label: String, body: String) {

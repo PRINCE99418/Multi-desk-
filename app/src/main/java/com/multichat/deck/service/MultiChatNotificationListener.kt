@@ -166,7 +166,11 @@ class MultiChatNotificationListener : NotificationListenerService() {
         val titles = listOfNotNull(convTitle, extraTitle).filter { it.isNotBlank() }.distinct()
         if (titles.isEmpty()) return
 
-        notification.actions?.forEach { action ->
+        val allActions = buildList {
+            notification.actions?.let { addAll(it) }
+            runCatching { Notification.WearableExtender(notification).actions }.getOrNull()?.let { addAll(it) }
+        }
+        allActions.forEach { action ->
             val remoteInput = action.remoteInputs?.firstOrNull()
             if (remoteInput != null) {
                 titles.forEach { t ->
@@ -191,23 +195,27 @@ class MultiChatNotificationListener : NotificationListenerService() {
             ?: return
         val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() ?: ""
 
-        // Capture RemoteInput action under both conversation title & notification title
+        // Capture RemoteInput action under both conversation title & notification title (plus WearableExtender)
         registerNotificationReplyActions(sbn)
 
-        // Only skip notification body when Xposed module is actively heartbeating (not stale from a killed session)
+        // Always wake DeckViewModel to pull latest messages from WhatsApp's live DB over Binder (<150ms)
+        com.multichat.deck.bridge.BridgeEventBus.requestImmediateSync(pkg)
+
+        // Only skip direct notification ingestion if Xposed's incoming-message hook itself recently delivered a real-time message
         val pkgStatus = com.multichat.deck.bridge.BridgeStatusStore.statuses.value[pkg]
-        val xposedActiveForPkg = pkgStatus?.moduleActive == true &&
-            (System.currentTimeMillis() - pkgStatus.lastHeartbeatMs) < 90_000L
-        if (xposedActiveForPkg) return
+        val xposedRealtimeFlowing = pkgStatus != null &&
+            pkgStatus.lastRealtimeMessageMs > 0L &&
+            (System.currentTimeMillis() - pkgStatus.lastRealtimeMessageMs) < 30_000L
+        if (xposedRealtimeFlowing) return
 
         val trimmedText = text.trim()
         if (trimmedText.isEmpty()) return
         if (isUselessNotificationText(title, trimmedText)) return
 
         val now = System.currentTimeMillis()
-        val dedupKey = "$pkg|${title.trim()}|$trimmedText"
+        val dedupKey = "$pkg|${title.trim()}|$trimmedText|${sbn.postTime / 1000L}"
         val prevTs = recentNotifications.put(dedupKey, now)
-        if (prevTs != null && (now - prevTs) < 60_000L) return
+        if (prevTs != null && (now - prevTs) < 5_000L) return
         if (recentNotifications.size > 200) {
             recentNotifications.entries.removeIf { (now - it.value) > 120_000L }
         }

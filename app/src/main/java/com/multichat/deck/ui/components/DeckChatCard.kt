@@ -127,6 +127,7 @@ fun DeckChatCard(
     onSendSingleTag: (TaggedReplyEntity, String) -> Unit,
     onSendAllTags: (List<TaggedReplyEntity>) -> Unit,
     onRetryFailedMessage: (ChatMessageEntity) -> Unit,
+    onDeleteFailedMessage: (ChatMessageEntity) -> Unit = {},
     onInsertQuickReply: (String) -> Unit
 ) {
     var showMenu by remember { mutableStateOf(false) }
@@ -395,7 +396,8 @@ fun DeckChatCard(
                 val chronological = remember(recentMessagesDesc) { recentMessagesDesc.asReversed() }
                 val listState = rememberLazyListState()
 
-                LaunchedEffect(chronological.lastOrNull()?.messageKey) {
+                val lastMsg = chronological.lastOrNull()
+                LaunchedEffect(chronological.size, lastMsg?.messageKey, lastMsg?.deliveryStatus, lastMsg?.errorMessage) {
                     if (chronological.isNotEmpty()) {
                         listState.scrollToItem(chronological.lastIndex)
                     }
@@ -440,7 +442,8 @@ fun DeckChatCard(
                                     hapticsEnabled = hapticsEnabled,
                                     onSwipeTag = onTagMessage,
                                     onOpenInWhatsApp = onOpenInWhatsApp,
-                                    onRetrySend = onRetryFailedMessage
+                                    onRetrySend = onRetryFailedMessage,
+                                    onDeleteFailed = onDeleteFailedMessage
                                 )
                             }
                         }
